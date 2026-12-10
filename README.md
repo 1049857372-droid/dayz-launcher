@@ -4,6 +4,24 @@ DayZ 私服整合包启动器（PySide6 单文件 GUI）。管理客户端/服�
 
 > 本仓库**只放启动器源码**。游戏本体、模组、地图、经济配置都不在这里（体积大且含整合包商业内容），只随整合包分发。
 
+## 下载
+
+| 项 | 地址 |
+|---|---|
+| 最新版 Release | https://github.com/1049857372-droid/dayz-launcher/releases/latest |
+| 本版 exe 直链 | [DayZ-Launcher-v1.30.1.exe](https://github.com/1049857372-droid/dayz-launcher/releases/download/v1.30.1/DayZ-Launcher-v1.30.1.exe)（38 MB） |
+| 版本清单 | [`version.json`](version.json) |
+| 镜像（国内加速） | 在直链前加 `https://ghproxy.net/` 或 `https://gh-proxy.com/` |
+
+```
+SHA256: a74391e11fbb9f56e394731e2c3c4e18fb624c5d7e70f49d7a89b3a9a227db0f
+大小  : 38192051 字节
+```
+
+下载后核对：`certutil -hashfile DayZ-Launcher-v1.30.1.exe SHA256`。哈希不一致说明包不完整，不要运行。
+
+> 附件名是 ASCII 的 `DayZ-Launcher-v1.30.1.exe`（GitHub 对中文附件名会回落成 `default.exe`）。下载后**重命名为 `启动器.exe`** 再放进整合包根目录。
+
 ## 功能
 
 - **模组管理**：`+ 链接模组文件夹` 用目录联接（junction）把 `@Mod` 同时挂到 `DayZ\` 与 `DayZServer\`，两端共用一份实体；删除只拆链接，实体不丢
