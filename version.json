@@ -7,7 +7,7 @@
   "url": "https://github.com/1049857372-droid/dayz-launcher/releases/download/v1.30.2/DayZ-Launcher-v1.30.2.exe",
   "release_url": "https://github.com/1049857372-droid/dayz-launcher/releases/tag/v1.30.2",
   "repo_url": "https://github.com/1049857372-droid/dayz-launcher",
-  "sha256": "a39bbea9ca827cbd470303b49088bf61c6ac6d27ef35baab2cbad1605fac4eea",
-  "size": 38203422,
-  "notes": "新增检查更新（标题栏按钮 + 启动静默检查 + 自带下载校验与自替换重启）；版本号改为从 APP_VERSION 读取"
+  "sha256": "0f061e5d75236b7b32237dd318ab8e3d5e29d4fe1f6e6c30bd1964ea441844ca",
+  "size": 38204003,
+  "notes": "自动检查更新（Releases API 主源 + 镜像回落 + SHA256 校验 + 自替换重启）"
 }
