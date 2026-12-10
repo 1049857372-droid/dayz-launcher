@@ -22,8 +22,13 @@ import hashlib
 import shutil
 import socket
 import sqlite3
+import ssl
+import tempfile
 import unicodedata
 import subprocess
+import urllib.error
+import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -267,6 +272,9 @@ QPushButton#topBtn {
 QPushButton#topBtn:hover { background: #143726; border: 1px solid #2ee07a; color: #eafff0; }
 QPushButton#topBtn:pressed { background: #2ee07a; border: 1px solid #6bffae; color: #04140a; }
 QPushButton#topBtn:disabled { background: #050a05; border: 1px solid #0c1c10; color: #22422c; }
+QPushButton#topBtn[new="1"] { border: 1px solid #00d4ff; background: #0a2a3a; color: #7fe9ff; }
+QPushButton#topBtn[new="1"]:hover { background: #0f3a50; border: 1px solid #6be6ff; color: #d8f9ff; }
+QPushButton#topBtn[new="1"]:pressed { background: #00d4ff; border: 1px solid #a8f2ff; color: #04140a; }
 QPushButton#subTab { background: transparent; border: 1px solid #12341f; color: #6baf88; padding: 6px 16px; letter-spacing: 1px; }
 QPushButton#subTab:hover { color: #3bff8b; border: 1px solid #1e7a48; }
 QPushButton#subTab:checked { background: #17402a; border: 1px solid #1e9a58; color: #3bff8b; font-weight: bold; }
@@ -598,6 +606,234 @@ SERVER_DIR = ROOT / "DayZServer"
 CLIENT_EXE = CLIENT_DIR / "DayZ_x64.exe"
 SERVER_EXE = SERVER_DIR / "DayZServer_x64.exe"
 SERVER_CFG = SERVER_DIR / "serverDZ.cfg"
+
+
+# ---------- 版本与自动更新 ----------
+APP_VERSION = "1.30.2"
+UPDATE_OWNER = "1049857372-droid"
+UPDATE_REPO = "dayz-launcher"
+UPDATE_PAGE = "https://github.com/%s/%s/releases/latest" % (UPDATE_OWNER, UPDATE_REPO)
+
+# version.json 多源轮询：jsDelivr CDN 国内最快 → raw 直连 → 两个加速代理
+VER_SOURCES = (
+    "https://cdn.jsdelivr.net/gh/%s/%s@main/version.json" % (UPDATE_OWNER, UPDATE_REPO),
+    "https://raw.githubusercontent.com/%s/%s/main/version.json" % (UPDATE_OWNER, UPDATE_REPO),
+    "https://ghproxy.net/https://raw.githubusercontent.com/%s/%s/main/version.json"
+    % (UPDATE_OWNER, UPDATE_REPO),
+    "https://gh-proxy.com/https://raw.githubusercontent.com/%s/%s/main/version.json"
+    % (UPDATE_OWNER, UPDATE_REPO),
+)
+# exe 下载镜像前缀，空串 = 直连
+DL_MIRRORS = ("", "https://ghproxy.net/", "https://gh-proxy.com/", "https://ghfast.top/")
+
+
+def ver_tuple(s):
+    """'v1.30.2' → (1, 30, 2)；解析不出返回 ()。"""
+    s = str(s or "").strip().lstrip("vV")
+    out = []
+    for part in s.split("."):
+        m = re.match(r"\d+", part)
+        if not m:
+            break
+        out.append(int(m.group()))
+    return tuple(out)
+
+
+def ver_newer(remote, local=None):
+    """remote 是否比 local（默认当前版本）新。"""
+    r = ver_tuple(remote)
+    l = ver_tuple(local if local is not None else APP_VERSION)
+    return bool(r) and r > l
+
+
+def launcher_exe_path():
+    """当前运行的 exe 路径；源码态返回 None。"""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve()
+    return None
+
+
+def _url_opener():
+    """尊重 Windows 系统代理（Clash / Steam++ 等）；环境变量有值时优先。
+
+    环境变量 DAYZ_LAUNCHER_INSECURE=1 时跳过证书校验（本机走自签反代调试用）。
+    """
+    proxies = {}
+    try:
+        proxies = {k: v for k, v in urllib.request.getproxies().items() if v}
+    except Exception:
+        proxies = {}
+    if not proxies.get("https"):
+        try:
+            import winreg
+            key = winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+            try:
+                enable, _ = winreg.QueryValueEx(key, "ProxyEnable")
+                srv, _ = winreg.QueryValueEx(key, "ProxyServer")
+            finally:
+                winreg.CloseKey(key)
+            if enable and srv:
+                if "=" in srv:                       # http=1.2.3.4:8080;https=...
+                    for seg in srv.split(";"):
+                        if "=" in seg:
+                            name, addr = seg.split("=", 1)
+                            name = name.strip().lower()
+                            if name in ("http", "https"):
+                                proxies[name] = "http://" + addr.strip()
+                else:                                # 单地址，http/https 同用
+                    proxies["http"] = "http://" + srv.strip()
+                    proxies["https"] = "http://" + srv.strip()
+        except Exception:
+            pass
+    handlers = [urllib.request.ProxyHandler(proxies)]
+    if os.environ.get("DAYZ_LAUNCHER_INSECURE") == "1":
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        handlers.append(urllib.request.HTTPSHandler(context=ctx))
+    return urllib.request.build_opener(*handlers)
+
+
+def http_get(url, timeout=8, max_bytes=1 << 20):
+    """GET 并返回 bytes。非 200 抛异常。"""
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "DayZLauncher/%s" % APP_VERSION,
+        "Accept": "*/*",
+    })
+    with _url_opener().open(req, timeout=timeout) as r:
+        code = getattr(r, "status", 200) or 200
+        if code != 200:
+            raise RuntimeError("HTTP %s" % code)
+        return r.read(max_bytes)
+
+
+def fetch_manifest(timeout=6):
+    """按 VER_SOURCES 顺序取 version.json，返回 dict（带 _source）。全失败抛最后一个异常。"""
+    last = None
+    for url in VER_SOURCES:
+        try:
+            raw = http_get(url, timeout=timeout, max_bytes=256 * 1024)
+            data = json.loads(raw.decode("utf-8-sig"))
+            if isinstance(data, dict) and data.get("version"):
+                data["_source"] = url
+                return data
+            last = RuntimeError("清单缺 version 字段：%s" % url)
+        except Exception as e:
+            last = e
+    raise last or RuntimeError("没有可用的更新源")
+
+
+class UpdateCheckWorker(QThread):
+    """后台取版本清单，避免 UI 卡住。"""
+    done = Signal(bool, object)          # (ok, manifest | 错误文本)
+
+    def run(self):
+        try:
+            self.done.emit(True, fetch_manifest())
+        except Exception as e:
+            self.done.emit(False, "%s: %s" % (type(e).__name__, e))
+
+
+class UpdateDownloadWorker(QThread):
+    """下载新 exe，逐个镜像重试，边下边报进度。"""
+    progress = Signal(int, int)          # 已下载, 总字节（0 表示未知）
+    done = Signal(bool, str)             # (ok, 本地路径 | 错误文本)
+
+    def __init__(self, url, dest, sha256="", mirrors=DL_MIRRORS):
+        super().__init__()
+        self.url = url
+        self.dest = Path(dest)
+        self.sha256 = (sha256 or "").strip().lower()
+        self.mirrors = mirrors
+
+    def run(self):
+        last = "无可用下载地址"
+        for prefix in self.mirrors:
+            target = self.url
+            if prefix:
+                if prefix.endswith("/") and target.startswith("https://"):
+                    target = prefix + target
+                else:
+                    target = prefix + target
+            try:
+                self.dest.parent.mkdir(parents=True, exist_ok=True)
+                req = urllib.request.Request(target, headers={
+                    "User-Agent": "DayZLauncher/%s" % APP_VERSION,
+                    "Accept": "*/*",
+                })
+                h = hashlib.sha256()
+                got = 0
+                tmp = self.dest.with_suffix(".part")
+                with _url_opener().open(req, timeout=30) as r:
+                    total = int(r.headers.get("Content-Length") or 0)
+                    with open(tmp, "wb") as f:
+                        while True:
+                            chunk = r.read(256 * 1024)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            h.update(chunk)
+                            got += len(chunk)
+                            self.progress.emit(got, total)
+                if total and got != total:
+                    last = "下载不完整（%d/%d）" % (got, total)
+                    tmp.unlink(missing_ok=True)
+                    continue
+                if self.sha256 and h.hexdigest().lower() != self.sha256:
+                    last = "SHA256 不匹配（得到 %s）" % h.hexdigest()[:16]
+                    tmp.unlink(missing_ok=True)
+                    continue
+                tmp.replace(self.dest)
+                self.done.emit(True, str(self.dest))
+                return
+            except Exception as e:
+                last = "%s: %s" % (type(e).__name__, e)
+                try:
+                    self.dest.with_suffix(".part").unlink(missing_ok=True)
+                except Exception:
+                    pass
+                continue
+        self.done.emit(False, last)
+
+
+def install_update(new_exe, exe_path):
+    """写一个等待本进程退出的 bat，替换 exe 后自动重启。返回 bat 路径。"""
+    new_exe = Path(new_exe)
+    exe_path = Path(exe_path)
+    name = exe_path.name
+    bak = exe_path.with_name(name + ".old")
+    bat = exe_path.with_name("_self_update.bat")
+    script = (
+        "@echo off\r\n"
+        "chcp 936 >nul\r\n"
+        "title DayZ Launcher Update\r\n"
+        ":wait\r\n"
+        'tasklist /fi "imagename eq %s" 2>nul | find /i "%s" >nul\r\n'
+        "if errorlevel 1 goto go\r\n"
+        "timeout /t 1 /nobreak >nul\r\n"
+        "goto wait\r\n"
+        ":go\r\n"
+        'move /y "%s" "%s" >nul 2>nul\r\n'
+        'copy /y "%s" "%s" >nul 2>nul\r\n'
+        'if errorlevel 1 goto rollback\r\n'
+        'start "" "%s"\r\n'
+        'del "%%~f0" >nul 2>nul\r\n'
+        "exit /b 0\r\n"
+        ":rollback\r\n"
+        'move /y "%s" "%s" >nul 2>nul\r\n'
+        "echo 替换失败，已回滚到旧版本。\r\n"
+        "pause\r\n"
+        "exit /b 1\r\n"
+    ) % (name, name, exe_path, bak, new_exe, exe_path, exe_path, bak, exe_path)
+    bat.write_bytes(script.encode("gbk", "replace"))
+    subprocess.Popen(["cmd", "/c", str(bat)],
+                     creationflags=0x00000008,          # DETACHED_PROCESS
+                     close_fds=True,
+                     cwd=str(exe_path.parent))
+    return bat
+
 SERVER_PROFILES = SERVER_DIR / "!Server-Profiles"
 MISSION_DIR = SERVER_DIR / "mpmissions"
 
@@ -1947,6 +2183,11 @@ class Launcher(QMainWindow):
         self._ready_cache = (0.0, None)    # (采样时间, 结论) 节流，避免每秒读盘
         self._corrupt_notified = False     # 存档拖死服务端的提示只弹一次
         self.client_mode = False           # 客户端模式：本机不开服，只连局域网服务器
+        self._update_manifest = None       # 检查更新拿到的新版清单
+        self._upd_checking = False
+        self._upd_downloading = False
+        self._upd_worker = None
+        self._dl_worker = None
         self._lan_worker = None            # 局域网扫描线程
         self._lan_scanning = False
         self.vpp_root = None              # 当前使用的 VPPAdminTools 目录
@@ -1973,6 +2214,8 @@ class Launcher(QMainWindow):
         self.log("TIP :: 换地图会同步修改 serverDZ.cfg 的 template 字段（CFG 设置页可见）。")
         # 窗口画完再体检：缺客户端/服务端目录先提醒，再决定要不要询问导入
         QTimer.singleShot(400, self._startup_env_check)
+        # 启动 4 秒后静默查一次新版（不弹窗，失败也不打扰）
+        QTimer.singleShot(4000, lambda: self.check_update(interactive=False))
 
     # ---------- 配置 ----------
     def default_config(self):
@@ -2397,10 +2640,172 @@ class Launcher(QMainWindow):
             "签名密钥缺失会自动装进 DayZServer\\keys（缺它进服必被踢）")
         self.btn_refresh_env.clicked.connect(lambda: self.refresh_all(interactive=True))
         h.addWidget(self.btn_refresh_env)
-        tag = QLabel("v1.30  |  STANDALONE")
+        # 检查更新：静默检查发现新版会自己变成青色「vX.Y.Z 可用」
+        self.btn_update = QPushButton("↓  检查更新")
+        self.btn_update.setObjectName("topBtn")
+        self.btn_update.setFixedHeight(26)
+        self.btn_update.setFixedWidth(132)      # 固定宽度：文案变化时标题栏不跳动
+        self.btn_update.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_update.setToolTip(
+            "从 GitHub 检查启动器是否有新版本（%s）。\n"
+            "发现新版会变色提示，点一下即可下载并自动替换重启。\n"
+            "依次尝试 jsDelivr / raw / 两个加速镜像，都连不上就静默跳过。" % UPDATE_PAGE)
+        self.btn_update.clicked.connect(self.on_update_clicked)
+        h.addWidget(self.btn_update)
+        tag = QLabel("v%s  |  STANDALONE" % APP_VERSION)
         tag.setObjectName("tag")
         h.addWidget(tag)
         return bar
+
+    # ---------- 检查更新 ----------
+    def _set_update_btn(self, text, is_new=False, enabled=True):
+        self.btn_update.setText(text)
+        want = "1" if is_new else "0"
+        if self.btn_update.property("new") != want:
+            self.btn_update.setProperty("new", want)
+            self.btn_update.style().unpolish(self.btn_update)
+            self.btn_update.style().polish(self.btn_update)
+        self.btn_update.setEnabled(enabled)
+
+    def on_update_clicked(self):
+        if self._upd_downloading:
+            return
+        m = self._update_manifest
+        if m and ver_newer(m.get("version")):
+            self._prompt_update(m)          # 已知有新版：直接进更新流程
+        else:
+            self.check_update(interactive=True)
+
+    def check_update(self, interactive=True):
+        """后台查版本清单。interactive=False 时完全静默（启动自动查用）。"""
+        if self._upd_checking or self._upd_downloading:
+            return
+        self._upd_checking = True
+        self._set_update_btn("…  查询中", bool(self._update_manifest), False)
+        w = UpdateCheckWorker()
+        self._upd_worker = w
+        w.done.connect(lambda ok, payload, it=interactive: self._on_check_done(ok, payload, it))
+        w.start()
+
+    def _on_check_done(self, ok, payload, interactive):
+        self._upd_checking = False
+        if not ok:
+            self._set_update_btn("↓  检查更新")
+            self.log("UPDATE :: 检查失败（%s）" % payload)
+            if interactive:
+                HackerDialog(
+                    self, "检查更新",
+                    "连不上更新服务器。\n\n%s\n\n"
+                    "常见原因：\n"
+                    "  · 本机没联网，或 DNS 被拦截\n"
+                    "  · GitHub 在当前网络不可达\n\n"
+                    "可以到下面这个页面手动下载最新版：\n%s" % (payload, UPDATE_PAGE),
+                    ["OK"]).exec()
+            return
+        m = payload
+        remote = m.get("version")
+        if ver_newer(remote):
+            self._update_manifest = m
+            self._set_update_btn("↓  v%s 可用" % remote, True)
+            self.log("UPDATE :: 发现新版本 v%s（当前 v%s），清单来源 %s"
+                     % (remote, APP_VERSION, m.get("_source", "?")))
+            if interactive:
+                self._prompt_update(m)
+            return
+        self._update_manifest = None
+        self._set_update_btn("↓  已是最新")
+        QTimer.singleShot(2500, lambda: self._set_update_btn("↓  检查更新"))
+        self.log("UPDATE :: 已是最新（本地 v%s，远端 v%s）" % (APP_VERSION, remote))
+        if interactive:
+            HackerDialog(self, "检查更新",
+                         "当前已是最新版本 v%s。\n\n清单来源：\n%s"
+                         % (APP_VERSION, m.get("_source", "")), ["OK"]).exec()
+
+    def _prompt_update(self, m):
+        remote = m.get("version")
+        size = m.get("size") or 0
+        notes = (m.get("notes") or "").strip()
+        lines = ["发现新版本：v%s（当前 v%s）" % (remote, APP_VERSION)]
+        try:
+            lines.append("体积：%s" % (human_size(int(size)) if size else "未知"))
+        except Exception:
+            lines.append("体积：未知")
+        if notes:
+            lines += ["", "更新说明：", notes]
+        lines += ["", "下载后会自动校验 SHA256，再替换当前 exe 并重启启动器。",
+                  "旧版会备份为 <当前exe>.old，替换失败自动回滚。"]
+        dlg = HackerDialog(self, "发现新版本 v%s" % remote, "\n".join(lines),
+                           ["立即更新", "稍后"], default_index=0)
+        dlg.exec()
+        if dlg.result_index == 0:
+            self._download_update(m)
+
+    def _download_update(self, m):
+        url = (m.get("url") or "").strip()
+        if not url:
+            HackerDialog(self, "无法自动更新",
+                         "版本清单里没有下载地址。\n\n请手动到下面页面下载最新版：\n%s"
+                         % UPDATE_PAGE, ["OK"]).exec()
+            return
+        exe = launcher_exe_path()
+        if exe is None:
+            HackerDialog(self, "无法自动更新",
+                         "当前是源码运行模式，没有可替换的 exe。\n\n"
+                         "请到下面页面下载打包版：\n%s" % UPDATE_PAGE, ["OK"]).exec()
+            return
+        self._upd_downloading = True
+        self._set_update_btn("↓  0%", True, False)
+        dest = (Path(tempfile.gettempdir()) / "dayz_launcher_update"
+                / ("launcher_%s.exe" % str(m.get("version") or "new").replace(".", "_")))
+        w = UpdateDownloadWorker(url, dest, m.get("sha256") or "")
+        self._dl_worker = w
+        w.progress.connect(self._on_dl_progress)
+        w.done.connect(self._on_dl_done)
+        self.log("UPDATE :: 开始下载 v%s → %s" % (m.get("version"), dest))
+        w.start()
+
+    def _on_dl_progress(self, got, total):
+        if total:
+            self._set_update_btn("↓  %d%%" % int(got * 100 / total), True, False)
+            self.btn_update.setToolTip("正在下载新版本…\n%s / %s"
+                                       % (human_size(got), human_size(total)))
+        else:
+            self._set_update_btn("↓  %s" % human_size(got), True, False)
+
+    def _on_dl_done(self, ok, payload):
+        self._upd_downloading = False
+        if not ok:
+            self._set_update_btn("↓  下载失败", True)
+            self.btn_update.setToolTip("自动更新失败，可手动下载")
+            self.log("UPDATE :: 下载失败（%s）" % payload)
+            HackerDialog(self, "下载失败",
+                         "自动下载没有成功：\n\n%s\n\n"
+                         "可以到下面页面手动下载，覆盖原 exe 即可：\n%s"
+                         % (payload, UPDATE_PAGE), ["OK"]).exec()
+            return
+        exe = launcher_exe_path()
+        remote = (self._update_manifest or {}).get("version", "")
+        dlg = HackerDialog(
+            self, "下载完成",
+            "新版本已下载并通过 SHA256 校验：\n%s\n\n"
+            "现在替换并重启启动器？\n\n"
+            "· 当前 exe 会备份成 %s.old\n"
+            "· 替换失败会自动回滚到旧版" % (payload, exe.name),
+            ["立即重启", "稍后"], default_index=0)
+        dlg.exec()
+        if dlg.result_index != 0:
+            self._set_update_btn("↓  v%s 可用" % remote, True)
+            return
+        try:
+            install_update(payload, exe)
+        except Exception as e:
+            self.log("UPDATE :: 启动替换脚本失败（%s）" % e)
+            HackerDialog(self, "替换失败",
+                         "没能启动更新脚本：\n%s\n\n请手动用下面这个文件覆盖当前 exe：\n%s"
+                         % (e, payload), ["OK"]).exec()
+            return
+        self.log("UPDATE :: 已启动替换脚本，主程序即将退出")
+        QTimer.singleShot(600, QApplication.instance().quit)
 
     def _build_rail(self):
         """左栏 196px：三个竖排按钮 + 服务器状态（IP/端口可编辑）。"""
