@@ -623,6 +623,10 @@ VER_SOURCES = (
     "https://gh-proxy.com/https://raw.githubusercontent.com/%s/%s/main/version.json"
     % (UPDATE_OWNER, UPDATE_REPO),
 )
+# ★ 主源走 Releases API：实时、权威，没有 CDN 缓存滞后问题
+#   （jsDelivr 的 @main 会缓存十几小时，发完新版老用户查不到，只能降级做备源）
+GITHUB_API_LATEST = "https://api.github.com/repos/%s/%s/releases/latest" % (
+    UPDATE_OWNER, UPDATE_REPO)
 # exe 下载镜像前缀，空串 = 直连
 DL_MIRRORS = ("", "https://ghproxy.net/", "https://gh-proxy.com/", "https://ghfast.top/")
 
@@ -696,12 +700,15 @@ def _url_opener():
     return urllib.request.build_opener(*handlers)
 
 
-def http_get(url, timeout=8, max_bytes=1 << 20):
+def http_get(url, timeout=8, max_bytes=1 << 20, extra_headers=None):
     """GET 并返回 bytes。非 200 抛异常。"""
-    req = urllib.request.Request(url, headers={
+    headers = {
         "User-Agent": "DayZLauncher/%s" % APP_VERSION,
         "Accept": "*/*",
-    })
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(url, headers=headers)
     with _url_opener().open(req, timeout=timeout) as r:
         code = getattr(r, "status", 200) or 200
         if code != 200:
@@ -709,9 +716,50 @@ def http_get(url, timeout=8, max_bytes=1 << 20):
         return r.read(max_bytes)
 
 
+def _manifest_from_api(timeout=8):
+    """从 Releases API 组装清单：实时无缓存，sha256 从 Release 说明里提取。"""
+    raw = http_get(GITHUB_API_LATEST, timeout=timeout, max_bytes=512 * 1024,
+                   extra_headers={"Accept": "application/vnd.github+json"})
+    d = json.loads(raw.decode("utf-8"))
+    tag = str(d.get("tag_name") or "").strip().lstrip("vV")
+    if not tag:
+        raise RuntimeError("Release 没有 tag_name")
+    asset = None
+    for a in (d.get("assets") or []):
+        if str(a.get("name", "")).lower().endswith(".exe"):
+            asset = a
+            break
+    if not asset:
+        raise RuntimeError("Release 没有 exe 附件")
+    body = d.get("body") or ""
+    m = re.search(r"SHA256[:\s]+([0-9a-fA-F]{64})", body)
+    notes = []
+    for ln in body.splitlines():
+        s = ln.strip().lstrip("-*·> ").strip()
+        if not s or s.startswith("#") or s.startswith("```"):
+            continue
+        if s.upper().startswith("SHA256") or s.startswith("大小"):
+            continue
+        notes.append(s)
+    return {
+        "version": tag,
+        "tag": "v" + tag,
+        "url": asset.get("browser_download_url", ""),
+        "asset_name": asset.get("name", ""),
+        "size": asset.get("size") or 0,
+        "sha256": (m.group(1).lower() if m else ""),
+        "notes": "\n".join(notes)[:1200],
+        "_source": GITHUB_API_LATEST,
+    }
+
+
 def fetch_manifest(timeout=6):
-    """按 VER_SOURCES 顺序取 version.json，返回 dict（带 _source）。全失败抛最后一个异常。"""
+    """先试 Releases API（实时），再按 VER_SOURCES 取静态清单。全失败抛最后一个异常。"""
     last = None
+    try:
+        return _manifest_from_api(timeout=max(timeout, 8))
+    except Exception as e:
+        last = e
     for url in VER_SOURCES:
         try:
             raw = http_get(url, timeout=timeout, max_bytes=256 * 1024)
