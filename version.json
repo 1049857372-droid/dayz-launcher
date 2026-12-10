@@ -1,0 +1,9 @@
+{
+  "owner": "GITHUB_USER",
+  "repo": "dayz-launcher",
+  "version": "1.30.1",
+  "url": "https://github.com/GITHUB_USER/dayz-launcher/releases/download/v1.30.1/启动器.exe",
+  "sha256": "a74391e11fbb9f56e394731e2c3c4e18fb624c5d7e70f49d7a89b3a9a227db0f",
+  "size": 38192051,
+  "notes": "客户端模式只链本机 DayZ；两个按钮移入标题栏；局域网扫描"
+}
