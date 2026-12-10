@@ -1,0 +1,29 @@
+# ---- 游戏与模组：绝对不进仓库（整合包 20 GB，且含商业配置）----
+DayZ/
+DayZServer/
+模组/
+*.pbo
+*.bisign
+*.bikey
+*.paa
+
+# ---- 构建产物 ----
+build/
+dist/
+__pycache__/
+*.pyc
+
+# ---- 运行期数据（含本机 IP / 挂载列表 / 玩家名，不能公开）----
+data/launcher_config.json
+data/launcher_stderr.log
+data/launcher_crash.log
+data/lost_mods.json
+data/inedia_presets/
+data/data/
+
+# ---- 二进制与备份 ----
+启动器.exe
+*.exe
+*.bak_*
+*.old
+_self_update.bat
