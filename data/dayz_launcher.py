@@ -727,7 +727,8 @@ def local_ipv4_list():
     out, seen = [], set()
     try:
         txt = subprocess.run(["ipconfig"], capture_output=True, text=True,
-                             timeout=6, errors="ignore").stdout
+                             timeout=6, errors="ignore",
+                             creationflags=0x08000000).stdout
         for line in txt.splitlines():
             if "IPv4" not in line and "IP Address" not in line:
                 continue
@@ -750,7 +751,8 @@ def arp_ipv4_list():
     out = []
     try:
         txt = subprocess.run(["arp", "-a"], capture_output=True, text=True,
-                             timeout=6, errors="ignore").stdout
+                             timeout=6, errors="ignore",
+                             creationflags=0x08000000).stdout
         for line in txt.splitlines():
             m = re.match(r"\s*(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\s+([0-9a-fA-F-]{11,17})", line)
             if not m:
@@ -764,15 +766,280 @@ def arp_ipv4_list():
     return out
 
 
+def ping_ok(ip, timeout_ms=300):
+    """ICMP ping 判断主机是否在线（返回码 0=通）。只看返回码，不解析输出编码。"""
+    try:
+        r = subprocess.run(["ping", "-n", "1", "-w", str(int(timeout_ms)), str(ip)],
+                           capture_output=True, timeout=4, errors="ignore",
+                           creationflags=0x08000000)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def udp_port_open(ip, port, timeout=0.4):
+    """UDP 探测端口是否监听：无 ICMP 不可达（超时）= 端口监听中(开放)；
+    ICMP 不可达(10054)= 端口关闭。必须先用 ping_ok 过滤掉不存在的主机，
+    否则「不存在的主机」也会超时被误判为开放。"""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        s.connect((ip, int(port)))
+        s.send(b"\x00")
+        s.recv(1024)
+        return True
+    except socket.timeout:
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def udp_dayz_probe(ip, game_port, timeout=0.4):
+    """DayZ 服务端特征探测：game_port 与 game_port+2 两个 UDP 端口同时监听。
+    双端口是 DayZ 专服的特征（路由器/手机/普通设备不会同时开两个连续 UDP 端口），
+    用它代替单端口探测，能大幅压掉「防火墙静默丢弃」造成的误报。"""
+    try:
+        gp = int(game_port)
+    except (TypeError, ValueError):
+        gp = 2302
+    return udp_port_open(ip, gp, timeout) and udp_port_open(ip, gp + 2, timeout)
+
+
+def verify_dayz_server(ip, game_port, timeout=0.5):
+    """验证 ip:game_port 是否为在线 DayZ 服务器（不依赖 A2S 查询端口）。
+    返回 (status, detail)：
+      online          → 主机在线且 DayZ 特征端口开放，可直连
+      host_up_no_port → 主机在线但端口没开（服务器可能没启动）
+      offline         → 主机离线/不可达
+    """
+    try:
+        gp = int(game_port)
+    except (TypeError, ValueError):
+        gp = 2302
+    if not ping_ok(ip):
+        return "offline", "主机 %s 离线或不可达" % ip
+    g1 = udp_port_open(ip, gp, timeout)
+    g2 = udp_port_open(ip, gp + 2, timeout)
+    if g1 and g2:
+        return "online", "DayZ 服务器在线（特征端口 %d / %d 均开放）" % (gp, gp + 2)
+    if g1:
+        return "online", "游戏端口 %d 开放，服务器很可能在线" % gp
+    return "host_up_no_port", "主机在线，但端口 %d / %d 未开放（服务器可能未启动）" % (gp, gp + 2)
+
+
+class VerifyWorker(QThread):
+    """后台线程：优先局域网互联查询，失败回退 UDP 端口探测。"""
+    done = Signal(dict)                         # {source: interop|probe, ...}
+
+    def __init__(self, ip, port, parent=None):
+        super().__init__(parent)
+        self.ip = ip
+        self.port = int(port)
+
+    def run(self):
+        info = lan_query_server(self.ip)
+        if info:
+            self.done.emit({"source": "interop", "info": info})
+            return
+        st, detail = verify_dayz_server(self.ip, self.port)
+        self.done.emit({"source": "probe", "status": st, "detail": detail})
+
+
+# ---------- 局域网互联（服务端启动器 ↔ 客户端启动器 直接通信，不依赖 Steam/A2S） ----------
+LAN_INTEROP_PORT = 2305            # 服务端启动器监听的互联端口（避开 DayZ 的 2302/2304）
+LAN_QUERY = b"BM_QUERY"            # 客户端 → 服务端：查询就绪状态
+LAN_RESP_PREFIX = "BM_RESP|"       # 服务端 → 客户端：状态快照前缀
+
+
+def _parse_lan_resp(data):
+    """解析服务端启动器的 BM_RESP 应答，返回 dict 或 None。"""
+    txt = data.decode("utf-8", "replace")
+    if not txt.startswith(LAN_RESP_PREFIX):
+        return None
+    parts = txt[len(LAN_RESP_PREFIX):].split("|")
+    if len(parts) < 6:
+        return None
+    return {
+        "verdict": parts[0], "hostname": parts[1], "ip": parts[2],
+        "game_port": parts[3], "map": parts[4], "maxplayers": parts[5],
+    }
+
+
+def lan_query_server(ip, port=LAN_INTEROP_PORT, timeout=1.2):
+    """客户端侧：向服务端启动器发一次互联查询，返回 dict 或 None。
+    返回键：verdict(ready/loading/failed/corrupt/stopped)、hostname、ip、game_port、map、maxplayers。
+    """
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        s.sendto(LAN_QUERY, (ip, int(port)))
+        data, _ = s.recvfrom(2048)
+    except Exception:
+        return None
+    finally:
+        s.close()
+    return _parse_lan_resp(data)
+
+
+def lan_broadcast_discover(timeout=1.2):
+    """UDP 广播发现：向 255.255.255.255 与各子网广播地址发 BM_QUERY，
+    收集服务端启动器的应答。返回 [{"ip": ip, "info": {...}}, ...]，
+    自动过滤本机与 verdict=client（其它客户端机）的应答。"""
+    out, seen = [], set()
+    mine = set(local_ipv4_list())
+    targets = set()
+    for ip in mine:
+        p = ip.split(".")
+        if len(p) == 4 and all(x.isdigit() for x in p):
+            targets.add("%s.%s.%s.255" % (p[0], p[1], p[2]))
+    targets.add("255.255.255.255")
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    s.settimeout(timeout)
+    try:
+        for t in targets:
+            try:
+                s.sendto(LAN_QUERY, (t, LAN_INTEROP_PORT))
+            except Exception:
+                pass
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                data, addr = s.recvfrom(2048)
+            except socket.timeout:
+                break
+            except OSError:
+                break
+            ip = addr[0]
+            if ip in seen or ip in mine:
+                continue
+            info = _parse_lan_resp(data)
+            if not info or info.get("verdict") == "client":
+                continue
+            seen.add(ip)
+            info = dict(info)
+            info["ip"] = ip
+            out.append({"ip": ip, "info": info})
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+    return out
+
+
+def _lan_subnet_hosts():
+    """本机私有网段 /24 全段主机（跳过本机）。"""
+    mine = set(local_ipv4_list())
+    hosts, seen = [], set()
+    for ip in mine:
+        if not re.match(r"^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)", ip):
+            continue
+        pre = ip.rsplit(".", 1)[0]
+        for n in range(1, 255):
+            h = "%s.%d" % (pre, n)
+            if h in mine or h in seen:
+                continue
+            seen.add(h)
+            hosts.append(h)
+    return hosts
+
+
+def _lan_subnet_discover(timeout=0.5):
+    """网段扫描兜底：并发向 /24 每台主机发互联查询，谁应答谁是服务端启动器。"""
+    hosts = _lan_subnet_hosts()
+    out, seen = [], set()
+    if not hosts:
+        return out
+    with ThreadPoolExecutor(max_workers=96) as ex:
+        jobs = {ex.submit(lan_query_server, h, LAN_INTEROP_PORT, timeout): h for h in hosts}
+        for fut in as_completed(jobs):
+            h = jobs[fut]
+            try:
+                info = fut.result()
+                if info and h not in seen and info.get("verdict") != "client":
+                    seen.add(h)
+                    info = dict(info)
+                    info["ip"] = h
+                    out.append({"ip": h, "info": info})
+            except Exception:
+                pass
+    return out
+
+
+def lan_discover_servers(timeout=1.8):
+    """自动发现局域网服务端启动器：广播优先，无果则扫 /24 网段兜底。
+    返回 [{"ip": ip, "info": {...}}, ...]，按就绪程度排序（ready 最前）。"""
+    found = lan_broadcast_discover(timeout=0.9)
+    if not found:
+        found = _lan_subnet_discover(timeout=0.5)
+    order = {"ready": 0, "loading": 1, "stopped": 2, "failed": 3, "corrupt": 4}
+    found.sort(key=lambda d: order.get(d["info"].get("verdict"), 9))
+    return found
+
+
+class LanInteropServer(QThread):
+    """服务端侧：监听互联端口，应答客户端启动器的就绪状态查询。
+    只读主线程周期更新的快照字符串，绝不做任何 UI 操作（保证线程安全）。"""
+
+    def __init__(self, status_provider, port=LAN_INTEROP_PORT, parent=None):
+        super().__init__(parent)
+        self.port = int(port)
+        self._get = status_provider
+        self._stop = False
+
+    def run(self):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("0.0.0.0", self.port))
+            s.settimeout(0.4)
+        except OSError:
+            return
+        while not self._stop:
+            try:
+                data, addr = s.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if data != LAN_QUERY:
+                continue
+            try:
+                payload = self._get()
+                if payload:
+                    s.sendto(payload.encode("utf-8", "replace"), addr)
+            except Exception:
+                pass
+        try:
+            s.close()
+        except Exception:
+            pass
+
+    def stop(self):
+        self._stop = True
+
+
+class LanDiscoverWorker(QThread):
+    """后台线程：自动发现局域网里的服务端启动器（广播 + 网段扫描）。"""
+    done = Signal(list)                         # [{"ip": ip, "info": {...}}, ...]
+
+    def run(self):
+        self.done.emit(lan_discover_servers())
+
+
 class LanScanWorker(QThread):
     """后台线程：按 /24 扫一遍局域网，找应答 A2S_INFO 的 DayZ 服务器。"""
     progress = Signal(str)
     done = Signal(list, str)                     # servers[], error
 
-    def __init__(self, hosts, ports, parent=None):
+    def __init__(self, hosts, ports, parent=None, game_port=2302):
         super().__init__(parent)
         self.hosts = list(hosts)
         self.ports = list(ports)
+        self.game_port = int(game_port)
 
     def run(self):
         found, seen, errors = [], set(), []
@@ -798,6 +1065,49 @@ class LanScanWorker(QThread):
                                            % (finished, total, len(found)))
         except Exception as e:
             errors.append(str(e))
+        # 阶段2：A2S 未命中 → ping 过滤在线主机 → UDP 探测 2302 端口兜底。
+        # 局域网私服通常不开放 steamQueryPort（A2S 扫不到），但游戏端口 2302 一定在监听；
+        # 用「ping 确认在线 + UDP 2302 端口开放」把这类服务器揪出来。
+        a2s_ips = {info["ip"] for info in found}
+        probe_hosts = [h for h in self.hosts if h not in a2s_ips]
+        if probe_hosts:
+            self.progress.emit("LAN :: A2S 未命中，ping 探测 %d 台主机…" % len(probe_hosts))
+            alive = []
+            try:
+                with ThreadPoolExecutor(max_workers=96) as ex:
+                    pjobs = {ex.submit(ping_ok, h): h for h in probe_hosts}
+                    for fut in as_completed(pjobs):
+                        h = pjobs[fut]
+                        try:
+                            if fut.result():
+                                alive.append(h)
+                        except Exception:
+                            pass
+            except Exception as e:
+                errors.append(str(e))
+            if alive:
+                self.progress.emit("LAN :: 在线主机 %d 台，双端口探测 %d/%d …"
+                                   % (len(alive), self.game_port, self.game_port + 2))
+                try:
+                    with ThreadPoolExecutor(max_workers=96) as ex:
+                        ujobs = {ex.submit(udp_dayz_probe, h, self.game_port): h for h in alive}
+                        for fut in as_completed(ujobs):
+                            h = ujobs[fut]
+                            try:
+                                if fut.result():
+                                    key = (h, self.game_port)
+                                    if key not in seen:
+                                        seen.add(key)
+                                        found.append({
+                                            "ip": h, "qport": self.game_port, "game_port": self.game_port,
+                                            "name": "(端口探测)", "map": "", "game": "",
+                                            "appid": 0, "players": 0, "maxplayers": 0,
+                                            "probe_only": True,
+                                        })
+                            except Exception:
+                                pass
+                except Exception as e:
+                    errors.append(str(e))
         found.sort(key=lambda d: (-d["players"], d["ip"]))
         self.done.emit(found, "；".join(errors))
 
@@ -842,7 +1152,7 @@ SERVER_CFG = SERVER_DIR / "serverDZ.cfg"
 
 
 # ---------- 版本与自动更新 ----------
-APP_VERSION = "1.30.3"
+APP_VERSION = "1.30.10"
 UPDATE_OWNER = "1049857372-droid"
 UPDATE_REPO = "dayz-launcher"
 UPDATE_PAGE = "https://github.com/%s/%s/releases/latest" % (UPDATE_OWNER, UPDATE_REPO)
@@ -1959,14 +2269,15 @@ def junction_target_real(path):
 def make_junction(link, target):
     """建立目录联接，返回 (是否成功, 输出信息)。普通用户权限即可，无需管理员。"""
     p = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
-                       capture_output=True)
+                       capture_output=True, creationflags=0x08000000)
     out = (p.stdout + p.stderr).decode("gbk", "ignore").strip()
     return (p.returncode == 0 and is_junction(link)), out
 
 
 def remove_junction(path):
     """拆除目录联接：只删链接本身，绝不进入目标目录。返回 (是否成功, 输出信息)。"""
-    p = subprocess.run(["cmd", "/c", "rmdir", str(path)], capture_output=True)
+    p = subprocess.run(["cmd", "/c", "rmdir", str(path)], capture_output=True,
+                       creationflags=0x08000000)
     out = (p.stdout + p.stderr).decode("gbk", "ignore").strip()
     return p.returncode == 0, out
 
@@ -2352,6 +2663,106 @@ def save_cfg_doc(doc, path, enc, backup=True):
         data = data.replace("\n", "\r\n")
     payload = data.encode(enc)
     p = Path(path)
+    if backup and p.exists():
+        shutil.copy2(p, p.with_name(p.name + ".bak"))
+        prune_backups(p, keep=1)
+    p.write_bytes(payload)
+
+
+# ==================================================================
+# globals.xml 中央经济全局参数（db/globals.xml，与地图绑定）
+# ==================================================================
+GLOBALS_VAR_RE = re.compile(
+    r'^\s*<var\s+name="(?P<name>[^"]+)"\s+type="(?P<type>[01])"\s+value="(?P<value>[^"]*)"\s*/>\s*$')
+
+G_GEN, G_CLN, G_LOOT, G_TIME, G_IDLE, G_FLAG, G_WTH = (
+    "生成与数量", "清理与留存", "战利品", "时间与切换", "空闲模式", "旗帜与领地", "天气")
+GLOBALS_GROUP_ORDER = [G_GEN, G_CLN, G_LOOT, G_TIME, G_IDLE, G_FLAG, G_WTH]
+
+
+def _gb(k, l, g, h=""):
+    return FieldSpec(k, l, g, "bool", "", h, (), 0, 1)
+
+
+def _gi(k, l, g, lo, hi, u="", h=""):
+    return FieldSpec(k, l, g, "int", u, h, (), lo, hi)
+
+
+def _gf(k, l, g, lo, hi, u="", h=""):
+    return FieldSpec(k, l, g, "float", u, h, (), lo, hi)
+
+
+GLOBALS_FIELDS = [
+    _gi("ZombieMaxCount", "丧尸最大数量", G_GEN, 0, 100000, "只",
+        "CE 原生丧尸全图上限（Inedia 独立 AI 不受此控制）"),
+    _gi("AnimalMaxCount", "动物最大数量", G_GEN, 0, 100000, "只"),
+    _gi("InitialSpawn", "初始生成数量", G_GEN, 0, 100000, "个", "服务器启动时预生成的基础物资数量"),
+    _gi("SpawnInitial", "初始刷新总数", G_GEN, 0, 1000000, "个", "启动时 CE 刷新的物品总数"),
+    _gi("RespawnTypes", "可重生类型数", G_GEN, 0, 1000, "类"),
+    _gi("RespawnLimit", "重生次数上限", G_GEN, 0, 100000, "次"),
+    _gi("RespawnAttempt", "每次尝试次数", G_GEN, 0, 100, "次"),
+    _gb("RestartSpawn", "重启后立即生成", G_GEN, "1=重启后立即重新生成战利品"),
+
+    _gi("CleanupLifetimeDefault", "掉落物留存", G_CLN, 0, 86400, "秒", "地面没人捡的物品多久消失"),
+    _gi("CleanupLifetimeRuined", "损坏物品留存", G_CLN, 0, 86400, "秒"),
+    _gi("CleanupLifetimeDeadInfected", "丧尸尸体留存", G_CLN, 0, 86400, "秒"),
+    _gi("CleanupLifetimeDeadAnimal", "动物尸体留存", G_CLN, 0, 86400, "秒"),
+    _gi("CleanupLifetimeDeadPlayer", "玩家尸体留存", G_CLN, 0, 86400, "秒"),
+    _gi("CleanupLifetimeLimit", "清理触发阈值", G_CLN, 0, 10000, "个", "一个区域堆积物品超过此数才触发清理"),
+    _gi("CleanupAvoidance", "清理避让半径", G_CLN, 0, 10000, "米", "玩家附近此范围内不清理"),
+
+    _gb("LootProxyPlacement", "战利品代理放置", G_LOOT, "1=物品通过 proxy 实体生成"),
+    _gf("LootDamageMin", "战利品最小损耗", G_LOOT, 0, 1, "0-1", "0=全新"),
+    _gf("LootDamageMax", "战利品最大损耗", G_LOOT, 0, 1, "0-1", "0=全新"),
+    _gi("LootSpawnAvoidance", "刷新避让玩家", G_LOOT, 0, 10000, "米"),
+    _gi("ZoneSpawnDist", "区域生成距离", G_LOOT, 0, 10000, "米", "玩家周围多少米内活跃刷新"),
+    _gb("FoodDecay", "食物腐烂", G_LOOT, "1=食物会腐烂"),
+
+    _gi("TimeHopping", "换服冷却", G_TIME, 0, 3600, "秒", "防快速换服刷物资"),
+    _gi("TimeLogin", "登录耗时", G_TIME, 0, 600, "秒"),
+    _gi("TimeLogout", "登出耗时", G_TIME, 0, 600, "秒"),
+    _gi("TimePenalty", "非法登出惩罚", G_TIME, 0, 3600, "秒"),
+
+    _gb("IdleModeStartup", "启动即进空闲", G_IDLE, "1=启动时进入空闲模式"),
+    _gi("IdleModeCountdown", "空闲倒计时", G_IDLE, 0, 3600, "秒", "无玩家多少秒后进入空闲模式"),
+
+    _gi("FlagRefreshFrequency", "旗帜刷新频率", G_FLAG, 0, 31536000, "秒", "刷新领地物品的间隔"),
+    _gi("FlagRefreshMaxDuration", "旗帜最大持续", G_FLAG, 0, 31536000, "秒", "旗帜刷新物品的最长持续"),
+
+    _gb("WorldWetTempUpdate", "湿度温度更新", G_WTH, "1=世界湿度/温度实时更新"),
+]
+GLOBALS_SPECS = {s.key: s for s in GLOBALS_FIELDS}
+
+
+def load_globals(path):
+    """解析 db/globals.xml → (values: dict name→value_str, types: dict name→'0'/'1', text)。"""
+    p = Path(path)
+    raw = p.read_bytes()
+    text = raw.decode("utf-8-sig", "replace")
+    values, types = {}, {}
+    for line in text.splitlines():
+        m = GLOBALS_VAR_RE.match(line)
+        if m:
+            values[m.group("name")] = m.group("value")
+            types[m.group("name")] = m.group("type")
+    return values, types, text
+
+
+def save_globals(path, updates, backup=True):
+    """updates: {name: 新 value 字符串}。逐行只替换 value 属性，其余字节原样保留。"""
+    p = Path(path)
+    text = p.read_bytes().decode("utf-8")
+    nl = "\r\n" if "\r\n" in text else "\n"
+    out = []
+    for line in text.split("\n"):
+        line = line.rstrip("\r")
+        m = GLOBALS_VAR_RE.match(line)
+        if m and m.group("name") in updates:
+            old = m.group("value")
+            new = str(updates[m.group("name")])
+            line = line.replace('value="%s"' % old, 'value="%s"' % new, 1)
+        out.append(line)
+    payload = nl.join(out).encode("utf-8")
     if backup and p.exists():
         shutil.copy2(p, p.with_name(p.name + ".bak"))
         prune_backups(p, keep=1)
@@ -3059,6 +3470,14 @@ class Launcher(QMainWindow):
         self._dl_worker = None
         self._lan_worker = None            # 局域网扫描线程
         self._lan_scanning = False
+        self._verify_worker = None         # 服务器连接验证线程
+        self._verifying = False
+        self._discover_worker = None       # 局域网服务端自动发现线程
+        self._discovering = False
+        self._client_server_status = None  # 客户端模式下，互联查询返回的服务端状态 dict
+        self._status_row_widgets = {}      # 状态面板各行 row 引用（key→row，用于模式 show/hide）
+        self._lan_status_cache = ""        # 局域网互联状态快照（UDP 互联线程只读）
+        self._lan_interop = None           # 局域网互联服务端线程
         self.vpp_root = None              # 当前使用的 VPPAdminTools 目录
         self._vpp_perm_ok = False
         self._vpp_saved_ids = ""
@@ -3066,6 +3485,8 @@ class Launcher(QMainWindow):
         self._vpp_loading = False
         self.build_ui()
         self.apply_config()
+        self._auto_client_mode_on_no_server()   # 纯客户端机（无 DayZServer）自动进客户端模式，不造服务端目录
+        self._start_lan_interop()
         self.ensure_profile_dir(quiet=True)   # 纯净包没有 profiles 文件夹 → 启动时就补上
         self.restore_mod_lists()
         self.sync_mod_lists()          # 启动即按磁盘实况校准（文件夹没了就从列表移除）
@@ -3194,6 +3615,28 @@ class Launcher(QMainWindow):
         self.chk_client_mode.setText("[√]  客户端模式" if mode else "[ ]  客户端模式")
         self._sync_server_buttons()
         self._sync_func_rail()
+
+    def _auto_client_mode_on_no_server(self):
+        """初始没有服务端环境 → 自动切客户端模式（本机只当客户端），不创建服务端文件夹/文件。
+
+        只在「当前是服务端模式」且「服务端程序缺失」时触发：
+        纯客户端机器（没放 DayZServer 目录）首次打开即自动进客户端模式，
+        后续 ensure_profile_dir / sync_mod_keys 等都会走客户端分支，不在本机造服务端目录。
+        """
+        if self.client_mode:
+            return
+        if SERVER_EXE.is_file():
+            return
+        self.client_mode = True
+        self.cfg["client_mode"] = True
+        self.chk_client_mode.blockSignals(True)
+        self.chk_client_mode.setChecked(True)
+        self.chk_client_mode.blockSignals(False)
+        self.chk_client_mode.setText("[√]  客户端模式")
+        self._sync_server_buttons()
+        self._sync_func_rail()
+        self._sync_status_visibility()
+        self.log("MODE :: 未检测到服务端程序（%s），已自动切换客户端模式：本机只当客户端，不创建服务端目录。" % SERVER_EXE)
 
     @staticmethod
     def list_items(widget):
@@ -3462,6 +3905,7 @@ class Launcher(QMainWindow):
         self.func_stack.addWidget(self._build_player_saves_page())  # 4 玩家存档
         self.func_stack.addWidget(self._build_logs_page())         # 5 日志管理（缓存+服日志+客日志 三合一）
         self.func_stack.addWidget(self._build_inedia_page())       # 6 丧尸难度（Inedia 三档）
+        self.func_stack.addWidget(self._build_globals_page())      # 7 经济参数（db/globals.xml）
         body.addWidget(self.func_stack, 1)
         outer.addLayout(body, 1)
 
@@ -3760,17 +4204,6 @@ class Launcher(QMainWindow):
 
         st = Panel("服务器状态", "")
         st.body.setSpacing(6)
-        # 标题栏右侧「刷新」：扫描局域网里的 DayZ 服务器，选中即可直接启动客户端
-        self.btn_lan_scan = SpinnerButton("⟳", spin_size=10, spin_x=-1, busy_text="")
-        self.btn_lan_scan.setObjectName("panelMini")
-        self.btn_lan_scan.setFixedSize(22, 20)
-        self.btn_lan_scan.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_lan_scan.setToolTip(
-            "刷新局域网服务器列表（UDP A2S 查询，扫描本机所在网段）。\n"
-            "找到后在下拉框里选中，自动填好 IP / 端口，直接点「启动客户端」就能进服。\n"
-            "服务端跑在局域网里另一台电脑、本机只当客户端时用这个。")
-        self.btn_lan_scan.clicked.connect(lambda: self.scan_lan_servers())
-        st.head.addWidget(self.btn_lan_scan)
         head = QHBoxLayout()
         head.setSpacing(8)
         self.dot = RingSpinner(size=14, thickness=2.0, color="#7b8399", track="#242a36")
@@ -3783,42 +4216,76 @@ class Launcher(QMainWindow):
         st.body.addLayout(head)
 
         self.status_labels = {}
-        self.status_labels["env"] = self._stat_row(st.body, "环境")
+        self.status_labels["env"] = self._stat_row(st.body, "环境", key="env")
         self.status_labels["env"].setWordWrap(False)      # 单行，避免折行顶乱行高
         self.status_labels["env"].setToolTip(
             "检查整合包根目录下的 DayZ / DayZServer 是否齐全。\n"
             "缺目录时：启动按钮会拒绝执行；模组列表按磁盘实况同步（文件夹没了就移出）。\n"
             "点顶部标题栏「⟳ 刷新环境」可随时重新体检。")
-        self.status_labels["map"] = self._stat_row(st.body, "当前地图")
+        self.status_labels["map"] = self._stat_row(st.body, "当前地图", key="map")
         self.status_labels["map"].setWordWrap(False)      # 单行省略，避免折行顶乱行高
-        self.status_labels["mods"] = self._stat_row(st.body, "模组配置")
+        self.status_labels["mods"] = self._stat_row(st.body, "模组配置", key="mods")
         self.status_labels["mods"].setWordWrap(False)   # 单行省略，避免折行把下面的按钮挤出面板
-        self.status_labels["mount"] = self._stat_row(st.body, "挂载模组")
+        self.status_labels["mount"] = self._stat_row(st.body, "挂载模组", key="mount")
         self.status_labels["mount"].setWordWrap(False)
         self.status_labels["mount"].setToolTip(
             "已挂载的条目数（客户端 / 服务端）。\n"
             "黄色 = 有条目只在某一端存在（另一端缺这个文件夹）。")
-        self.ip_edit = self._stat_row(st.body, "IP", editable=True, width=132)
-        self.port_edit = self._stat_row(st.body, "端口", editable=True, width=70)
-        # 局域网服务器：点标题栏 ⟳ 扫描后自动填充，选中即写回 IP / 端口
-        lan_row = QWidget()
-        lh = QHBoxLayout(lan_row)
-        lh.setContentsMargins(0, 0, 0, 0)
-        lh.setSpacing(6)
-        lk = QLabel("局域网")
+        self.ip_edit = self._stat_row(st.body, "IP", editable=True, width=132, key="ip")
+        self.port_edit = self._stat_row(st.body, "端口", editable=True, width=70, key="port")
+        # LAN 服务器列表（客户端模式专属）：只列服务器名称，双击直接直连进服
+        lan_box = QWidget()
+        lb = QVBoxLayout(lan_box)
+        lb.setContentsMargins(0, 2, 0, 0)
+        lb.setSpacing(4)
+        lan_head = QHBoxLayout()
+        lan_head.setSpacing(6)
+        lk = QLabel("LAN 服务器")
         lk.setObjectName("statLabel")
         lk.setMinimumWidth(52)
-        self.lan_combo = QComboBox()
-        self.lan_combo.setObjectName("statCombo")
-        self.lan_combo.addItem("未扫描（点 ⟳）", None)
-        self.lan_combo.setToolTip("点「服务器状态」标题栏右侧的 ⟳ 扫描局域网内的 DayZ 服务器。\n"
-                                  "选中一条 = 自动填 IP / 端口，直接启动客户端即可进服。")
-        self.lan_combo.currentIndexChanged.connect(lambda _i: self._lan_select())
-        lh.addWidget(lk)
-        lh.addWidget(self.lan_combo, 1)
-        st.body.addWidget(lan_row)
-        self.status_labels["run"] = self._stat_row(st.body, "运行状态")
-        self.status_labels["ready"] = self._stat_row(st.body, "客户端就绪")
+        lan_head.addWidget(lk)
+        lan_head.addStretch(1)
+        self.btn_lan_refresh = SpinnerButton("⟳ 刷新", spin_size=10, spin_x=-1, busy_text="")
+        self.btn_lan_refresh.setObjectName("panelMini")
+        self.btn_lan_refresh.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_lan_refresh.setToolTip(
+            "刷新局域网里的 DayZ 服务器（自动发现，无需手动填 IP）。\n"
+            "双击列表里的服务器 = 直接启动客户端直连进服。")
+        self.btn_lan_refresh.clicked.connect(self.on_lan_scan_clicked)
+        lan_head.addWidget(self.btn_lan_refresh)
+        self.lan_list = EmptyHintList("点「⟳ 刷新」搜索局域网 DayZ 服务器\n双击服务器名直接进服")
+        self.lan_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.lan_list.setToolTip("双击 = 直接启动客户端直连进服；单击选中后点「▶ 启动客户端」同样进服。")
+        self.lan_list.itemDoubleClicked.connect(self._on_lan_item_double)
+        self.lan_list.currentItemChanged.connect(self._on_lan_item_changed)
+        lb.addLayout(lan_head)
+        lb.addWidget(self.lan_list, 1)
+        st.body.addWidget(lan_box)
+        self._status_row_widgets["lan_box"] = lan_box
+        # 运行状态行（服务端模式专属）：右侧带 ⟳ 刷新本机状态
+        run_row = QWidget()
+        rh = QHBoxLayout(run_row)
+        rh.setContentsMargins(0, 0, 0, 0)
+        rh.setSpacing(6)
+        rk = QLabel("运行状态")
+        rk.setObjectName("statLabel")
+        rk.setMinimumWidth(52)
+        rh.addWidget(rk)
+        self.run_value = QLabel("--")
+        self.run_value.setObjectName("statValue")
+        self.run_value.setWordWrap(True)
+        rh.addWidget(self.run_value, 1)
+        self.btn_lan_scan = SpinnerButton("⟳", spin_size=10, spin_x=-1, busy_text="")
+        self.btn_lan_scan.setObjectName("panelMini")
+        self.btn_lan_scan.setFixedSize(22, 20)
+        self.btn_lan_scan.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_lan_scan.setToolTip("刷新本机服务端运行状态。")
+        self.btn_lan_scan.clicked.connect(self.on_lan_scan_clicked)
+        rh.addWidget(self.btn_lan_scan)
+        st.body.addWidget(run_row)
+        self._status_row_widgets["run_row"] = run_row
+        self.status_labels["run"] = self.run_value
+        self.status_labels["ready"] = self._stat_row(st.body, "服务端就绪", key="ready")
         self.status_labels["ready"].setToolTip(
             "服务端把世界加载完、允许玩家连接时显示「可以启动客户端」。\n"
             "判定依据：本次运行的 RPT 出现 Init sequence finished / [IdleMode] Entering IN；\n"
@@ -3827,7 +4294,7 @@ class Launcher(QMainWindow):
         lay.addWidget(st, 1)
         return rail
 
-    def _stat_row(self, parent_layout, label, editable=False, width=None):
+    def _stat_row(self, parent_layout, label, editable=False, width=None, key=None):
         row = QWidget()
         h = QHBoxLayout(row)
         h.setContentsMargins(0, 0, 0, 0)
@@ -3836,6 +4303,8 @@ class Launcher(QMainWindow):
         k.setObjectName("statLabel")
         k.setMinimumWidth(52)
         h.addWidget(k)
+        if key:
+            self._status_row_widgets[key] = row
         if editable:
             h.addStretch(1)
             v = QLineEdit()
@@ -3870,6 +4339,7 @@ class Launcher(QMainWindow):
         self.func_list.addPage("日志管理", 5, g_server)
         g_map = self.func_list.addGroup("地图文件配置")
         self.func_list.addPage("存档管理", 4, g_map)
+        self.func_list.addPage("经济参数", 7, g_map)
         g_mod = self.func_list.addGroup("模组配置")
         self.func_list.addPage("VPP管理", 1, g_mod)
         self.func_list.addPage("丧尸难度", 6, g_mod)
@@ -3891,14 +4361,11 @@ class Launcher(QMainWindow):
         self.save_config(quiet=True)
         self._sync_server_buttons()
         self._sync_func_rail()
+        self._sync_status_visibility()
         if checked:
             self.log("MODE :: 已切到「客户端模式」——本机不启动服务端，只连局域网服务器。")
-            ip = self.ip_edit.text().strip()
-            if not ip or ip in ("127.0.0.1", "localhost"):
-                self.log("MODE :: 当前 IP = %s，点「服务器状态」右侧 ⟳ 扫描局域网服务器，"
-                         "或手动填服务器内网 IP（如 192.168.1.5）。" % (ip or "(空)"))
-                # 地址还是本机 → 直接帮用户扫一遍，省一次点击
-                QTimer.singleShot(300, self.scan_lan_servers)
+            # 已填 IP 直接查；没填则自动发现（不用手动填 IP）
+            QTimer.singleShot(300, self.auto_discover_server)
         else:
             self.log("MODE :: 已切回「服务端模式」——本机负责开服，客户端连本机。")
         # 模式切换后两端语义变了：列表标记 / 服务端模组按钮 / 环境行都要跟着重算
@@ -3919,7 +4386,7 @@ class Launcher(QMainWindow):
         if lst is None:
             return
         srv_on = not getattr(self, "client_mode", False)
-        # 索引：0 模组管理 / 1 VPP管理 / 2 CFG设置 / 3 玩家信息 / 4 存档管理 / 5 日志管理 / 6 丧尸难度
+        # 索引：0 模组管理 / 1 VPP管理 / 2 CFG设置 / 3 玩家信息 / 4 存档管理 / 5 日志管理 / 6 丧尸难度 / 7 经济参数
         allow_client = (0, 3, 5)
         server_tip = {
             1: ("VPP 凭证明文写在服务端 <profiles>/VPPAdminTools 下",
@@ -3930,6 +4397,8 @@ class Launcher(QMainWindow):
                 "客户端模式不可用：存档管理操作的是服务端的世界存档。"),
             6: ("丧尸难度写进服务端的模组配置文件夹",
                 "客户端模式不可用：丧尸难度配置在服务端的模组配置文件里。"),
+            7: ("中央经济参数位于服务端 <地图>/db/globals.xml",
+                "客户端模式不可用：经济参数改的是服务端地图目录里的 db/globals.xml。"),
         }
         for i in range(lst.count()):
             it = lst.item(i)
@@ -4017,15 +4486,64 @@ class Launcher(QMainWindow):
                 panel.hint.setText(on_txt if on else off_txt)
 
     def _client_mode_state(self):
-        """客户端模式下的状态点 / 客户端就绪文案（不读本机 RPT）。"""
-        ip = self.ip_edit.text().strip()
-        port = self.port_edit.text().strip() or "2302"
-        picked = self.lan_combo.currentData() if hasattr(self, "lan_combo") else None
-        if isinstance(picked, dict):
-            return ("客户端模式", "✔ 已选服务器", "#3fbf8f")
-        if ip and ip not in ("127.0.0.1", "localhost"):
-            return ("客户端模式", "待连接 %s" % ip, "#3fbf8f")
-        return ("客户端模式", "⚠ 未选服务器", "#ffd24d")
+        """客户端模式下的顶部状态点文案 / 就绪文案（由互联查询结果驱动）。"""
+        st = getattr(self, "_client_server_status", None)
+        if st is None:
+            return ("未连接服务器", "--", "#7b8399")
+        v = st.get("verdict")
+        if v == "ready":
+            return ("服务器就绪 · 可进服", "可以启动客户端", "#3fbf8f")
+        if v == "loading":
+            return ("服务器加载中", "加载世界…", "#ffd24d")
+        if v in ("failed", "corrupt"):
+            return ("服务器启动失败", "启动失败", "#e5484d")
+        if v == "stopped":
+            return ("服务器未启动", "--", "#ffd24d")
+        return ("未连接服务器", "--", "#7b8399")
+
+    def _sync_status_visibility(self):
+        """按客户端/服务端模式切换「服务器状态」面板里各行的显隐。"""
+        cm = self.client_mode
+        # 服务端模式专属行
+        for k in ("map", "mods", "run_row", "ready"):
+            w = self._status_row_widgets.get(k)
+            if w is not None:
+                w.setVisible(not cm)
+        # 客户端模式专属行
+        for k in ("ip", "port", "lan_box"):
+            w = self._status_row_widgets.get(k)
+            if w is not None:
+                w.setVisible(cm)
+        # 共用行（env / mount）始终显示
+
+    def _on_lan_item_changed(self, cur, _prev):
+        """LAN 表选中一行 → 自动填 IP / 端口并更新就绪状态。"""
+        if cur is None:
+            return
+        d = cur.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(d, dict):
+            return
+        info = d.get("info") or {}
+        self.ip_edit.setText(d.get("ip", ""))
+        if info.get("game_port"):
+            self.port_edit.setText(str(info.get("game_port")))
+        self._client_server_status = info
+        self.update_status()
+
+    def _on_lan_item_double(self, item):
+        """LAN 表双击 → 直接启动客户端，-connect 直连进服（不再进游戏手动选 LAN）。"""
+        d = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(d, dict):
+            return
+        info = d.get("info") or {}
+        self.ip_edit.setText(d.get("ip", ""))
+        if info.get("game_port"):
+            self.port_edit.setText(str(info.get("game_port")))
+        self._client_server_status = info
+        self.log("LAN :: 双击「%s」→ 直连 %s:%s 启动客户端。"
+                 % (info.get("hostname", "服务器"), d.get("ip", ""), info.get("game_port", "")))
+        self.update_status()
+        self.start_client()
 
     # ---------- 局域网服务器扫描 ----------
     def _lan_ports(self):
@@ -4080,6 +4598,169 @@ class Launcher(QMainWindow):
             return qport - 1
         return base
 
+    # ---------- 局域网互联：服务端监听 + 客户端验证 ----------
+    VERDICT_TXT = {
+        "ready":    "✅ 服务器已就绪，可以启动客户端",
+        "loading":  "⏳ 服务器世界加载中，请稍候…",
+        "failed":   "❌ 任务脚本异常，无法进服",
+        "corrupt":  "❌ 存档与模组不匹配，无法进服",
+        "stopped":  "⚠ 服务端启动器在线，但服务器未启动",
+        "client":   "ℹ 对方是客户端机，不是服务器",
+    }
+
+    def _start_lan_interop(self):
+        """启动局域网互联监听：本机作为服务端时，应答客户端启动器的就绪查询。"""
+        try:
+            if self._lan_interop is None:
+                self._lan_interop = LanInteropServer(
+                    lambda: self._lan_status_cache, LAN_INTEROP_PORT, self)
+                self._lan_interop.start()
+        except Exception as e:
+            self.log("INTEROP :: 互联监听启动失败：%s" % e)
+
+    def _build_lan_status(self):
+        """构造局域网互联状态快照：BM_RESP|<verdict>|<hostname>|<ip>|<game_port>|<map>|<maxplayers>"""
+        if self.client_mode:
+            verdict, hostname = "client", "客户端机"
+        else:
+            running = self.server_proc is not None and self.server_proc.poll() is None
+            hostname = self._server_hostname()
+            verdict = self._probe_ready() if running else "stopped"
+        ip = (local_ipv4_list() or ["127.0.0.1"])[0]
+        port = self.port_edit.text().strip() or "2302"
+        mission = self.mission_combo.currentText().strip() or "dayzOffline.chernarusplus"
+        maxp = self._server_maxplayers()
+        return "%s%s|%s|%s|%s|%s|%s" % (LAN_RESP_PREFIX, verdict, hostname, ip, port, mission, maxp)
+
+    def _server_hostname(self):
+        try:
+            txt = SERVER_CFG.read_text(encoding="utf-8-sig", errors="ignore")
+            m = re.search(r'hostname\s*=\s*"([^"]*)"', txt)
+            if m:
+                return m.group(1)
+        except Exception:
+            pass
+        return "DayZ 服务器"
+
+    def _server_maxplayers(self):
+        try:
+            txt = SERVER_CFG.read_text(encoding="utf-8-sig", errors="ignore")
+            m = re.search(r'maxPlayers\s*=\s*(\d+)', txt)
+            if m:
+                return m.group(1)
+        except Exception:
+            pass
+        return "0"
+
+    def on_lan_scan_clicked(self):
+        """⟳ 按钮：客户端模式=自动发现局域网服务端启动器；服务端模式=刷新本机状态。"""
+        if self.client_mode:
+            self.auto_discover_server()
+        else:
+            self.update_status()
+            self.log("STATUS :: 已刷新本机服务端运行状态。")
+
+    def auto_discover_server(self):
+        """客户端模式：自动发现局域网服务端启动器，无需手动填 IP。
+        已填 IP 时优先直接查那个 IP（更快），否则广播 + 网段扫描发现。"""
+        ip = self.ip_edit.text().strip()
+        if ip and ip not in ("127.0.0.1", "localhost"):
+            self.verify_connection()
+            return
+        if getattr(self, "_discovering", False) or getattr(self, "_verifying", False):
+            self.log("QUERY :: 上一次查询/发现还在跑，稍等。")
+            return
+        self._discovering = True
+        self.btn_lan_refresh.setBusy(True, "#35c2d4", switch_text=True)
+        if hasattr(self, "lan_list"):
+            self.lan_list.setEmptyHint("正在搜索局域网 DayZ 服务器…")
+        self.log("QUERY :: 自动发现局域网服务端启动器（广播 + 网段扫描）…")
+        self._discover_worker = LanDiscoverWorker(self)
+        self._discover_worker.done.connect(self._on_discover_done)
+        self._discover_worker.start()
+
+    def _on_discover_done(self, servers):
+        self._discovering = False
+        self._discover_worker = None
+        self.btn_lan_refresh.setBusy(False, switch_text=True)
+        self.lan_list.clear()
+        if not servers:
+            self.lan_list.setEmptyHint(
+                "没搜到服务器\n\n确认：①两台机同一网段\n②服务端那台已开本启动器\n③防火墙放行 UDP 2305\n\n点「⟳ 刷新」重试")
+            self._client_server_status = None
+            self.log("QUERY :: ❌ 没发现局域网服务端启动器。")
+            self.log("QUERY ::   确认：①两台机同一网段 ②服务端那台已开本启动器 ③防火墙放行 UDP 2305。")
+            self.update_status()
+            return
+        for d in servers:
+            info = d["info"]
+            self.log("QUERY :: 发现服务端 %s（%s · 状态 %s · 地图 %s · 上限 %s 人）"
+                     % (d["ip"], info.get("hostname", ""), info.get("verdict", ""),
+                        info.get("map", ""), info.get("maxplayers", "")))
+            it = QListWidgetItem(info.get("hostname") or d["ip"])
+            it.setData(Qt.ItemDataRole.UserRole, d)
+            it.setToolTip("%s\n%s:%s · %s · 地图 %s · 上限 %s 人\n双击直接进服" % (
+                info.get("hostname", ""), d["ip"], info.get("game_port", ""),
+                self.VERDICT_TXT.get(info.get("verdict", ""), "状态未知"),
+                info.get("map", ""), info.get("maxplayers", "")))
+            self.lan_list.addItem(it)
+        # 自动选中第一台（ready 优先，已在 lan_discover_servers 里排好序），触发填 IP/端口
+        self.lan_list.setCurrentRow(0)
+        self.log("QUERY :: 找到 %d 台服务器，已自动选中第一台，双击可直接进服。" % len(servers))
+        self.update_status()
+
+    def verify_connection(self):
+        """客户端模式：向服务端启动器发互联查询，更新运行状态与客户端就绪。"""
+        ip = self.ip_edit.text().strip()
+        try:
+            port = int(self.port_edit.text().strip() or 2302)
+        except ValueError:
+            port = 2302
+        if not ip or ip in ("127.0.0.1", "localhost"):
+            self.auto_discover_server()
+            return
+        if getattr(self, "_verifying", False):
+            self.log("QUERY :: 上一次查询还在跑，稍等。")
+            return
+        self._verifying = True
+        self.btn_lan_refresh.setBusy(True, "#35c2d4", switch_text=True)
+        self.log("QUERY :: 向 %s 的服务端启动器发互联查询…" % ip)
+        self._verify_worker = VerifyWorker(ip, port, self)
+        self._verify_worker.done.connect(self._on_verify_done)
+        self._verify_worker.start()
+
+    def _on_verify_done(self, result):
+        self._verifying = False
+        self.btn_lan_refresh.setBusy(False, switch_text=True)
+        if result.get("source") == "interop":
+            info = result["info"]
+            self._client_server_status = info
+            verdict = info.get("verdict", "stopped")
+            txt = self.VERDICT_TXT.get(verdict, "状态未知：%s" % verdict)
+            self.log("QUERY :: %s（服务器「%s」· %s:%s · 地图 %s · 上限 %s 人）"
+                     % (txt, info.get("hostname", ""), info.get("ip", ""),
+                        info.get("game_port", ""), info.get("map", ""), info.get("maxplayers", "")))
+            if verdict == "ready":
+                self.log("QUERY :: ✅ 服务器就绪，可直接双击 LAN 列表进服，或点「启动客户端」直连。")
+        else:
+            st = result.get("status")
+            detail = result.get("detail", "")
+            self.log("QUERY :: %s" % detail)
+            if st == "online":
+                self._client_server_status = {"verdict": "ready", "hostname": "服务器",
+                                              "ip": self.ip_edit.text().strip(),
+                                              "game_port": self.port_edit.text().strip(),
+                                              "map": "", "maxplayers": "0"}
+                self.log("QUERY :: ✅ 服务器在线，可双击 LAN 列表进服，或点「启动客户端」直连。")
+            elif st == "host_up_no_port":
+                self._client_server_status = {"verdict": "stopped", "hostname": "", "ip": "",
+                                              "game_port": "", "map": "", "maxplayers": "0"}
+                self.log("QUERY :: ⚠ 主机在线但端口未开（互联服务没跑，或服务器没启动）。")
+            else:
+                self._client_server_status = None
+                self.log("QUERY :: ❌ 主机离线/不可达，也没连上互联服务。")
+        self.update_status()
+
     def scan_lan_servers(self):
         """点 ⟳：后台扫局域网，结果写进「局域网」下拉框。"""
         if getattr(self, "_lan_scanning", False):
@@ -4087,6 +4768,10 @@ class Launcher(QMainWindow):
             return
         hosts = self._lan_hosts()
         ports = self._lan_ports()
+        try:
+            game_port = int(self.port_edit.text().strip() or 2302)
+        except ValueError:
+            game_port = 2302
         if not hosts:
             self._warn_dark("没有可扫的网段",
                             "没找到本机的局域网 IPv4 地址（只看到 127.0.0.1）。\n\n"
@@ -4099,7 +4784,7 @@ class Launcher(QMainWindow):
         self.lan_combo.setEnabled(False)
         self.log("LAN :: 开始扫描 %d 个地址 × %d 个端口（%s）…"
                  % (len(hosts), len(ports), ",".join(str(p) for p in ports)))
-        self._lan_worker = LanScanWorker(hosts, ports, self)
+        self._lan_worker = LanScanWorker(hosts, ports, self, game_port=game_port)
         self._lan_worker.progress.connect(self.log)
         self._lan_worker.done.connect(self._on_lan_scan_done)
         self._lan_worker.start()
@@ -4121,15 +4806,20 @@ class Launcher(QMainWindow):
             self.update_status()
             return
         for s in servers:
-            gp = self._guess_game_port(s["qport"])
-            s["game_port"] = gp
+            if s.get("probe_only"):
+                gp = s["game_port"]            # 已是游戏端口本身，勿再走「查询端口→游戏端口」映射
+                s["name"] = "DayZ 服务器（端口 %d 开放）" % gp
+            else:
+                gp = self._guess_game_port(s["qport"])
+                s["game_port"] = gp
             self.lan_combo.addItem("%s · %s:%d" % (s["name"], s["ip"], gp), s)
         self.lan_combo.setCurrentIndex(0)
         self.lan_combo.blockSignals(False)
         self.log("LAN :: 扫描结束，发现 %d 台：" % len(servers))
         for s in servers:
-            self.log("LAN ::   %s · %s:%d（查询 %d，%d/%d 人，地图 %s）"
-                     % (s["name"], s["ip"], s["game_port"], s["qport"],
+            tag = "端口探测" if s.get("probe_only") else "A2S"
+            self.log("LAN ::   %s · %s:%d（%s，%d/%d 人，地图 %s）"
+                     % (s["name"], s["ip"], s["game_port"], tag,
                         s["players"], s["maxplayers"], s["map"] or "?"))
         # 自动选中第一台：省一次点击，选中即写回 IP/端口
         self.lan_combo.setCurrentIndex(0)
@@ -5367,6 +6057,344 @@ class Launcher(QMainWindow):
         lay.addWidget(panel, 1)
         return page
 
+    # ---------- 中央经济参数页（db/globals.xml，与地图绑定） ----------
+    def _build_globals_page(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(7)
+
+        # 工具行：状态 + 重新载入 + 保存
+        tools = QWidget()
+        tools.setFixedHeight(30)
+        h = QHBoxLayout(tools)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(6)
+        self.globals_state = QLabel("○ 未载入")
+        self.globals_state.setObjectName("docState")
+        h.addWidget(self.globals_state)
+        h.addStretch(1)
+        b_reload = QPushButton("重新载入")
+        b_reload.setObjectName("subTab")
+        b_reload.setToolTip("重新读取当前地图的 db/globals.xml")
+        b_reload.clicked.connect(self.reload_globals)
+        h.addWidget(b_reload)
+        b_save = QPushButton("保存")
+        b_save.setObjectName("primary")
+        b_save.setFixedWidth(70)
+        b_save.setToolTip("把可视化改动写入 db/globals.xml（自动留 .bak 备份）")
+        b_save.clicked.connect(self.save_globals_visual)
+        h.addWidget(b_save)
+        lay.addWidget(tools)
+
+        # 读取文件行：默认跟随当前地图，可手动指定
+        dirrow = QWidget()
+        dh = QHBoxLayout(dirrow)
+        dh.setContentsMargins(0, 0, 0, 0)
+        dh.setSpacing(8)
+        k = QLabel("读取文件:")
+        k.setObjectName("statLabel")
+        k.setFixedWidth(88)
+        k.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.globals_path_label = QLabel("未载入")
+        self.globals_path_label.setObjectName("statValue")
+        self.globals_path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        b_open = QPushButton("打开目录")
+        b_open.setObjectName("cfg")
+        b_open.setFixedWidth(86)
+        b_open.setToolTip("在资源管理器里打开 globals.xml 所在目录")
+        b_open.clicked.connect(self.open_globals_dir)
+        b_change = QPushButton("更换")
+        b_change.setFixedWidth(86)
+        b_change.setToolTip("默认跟随当前地图（换地图自动切换）；也可手动指定某个 globals.xml")
+        b_change.clicked.connect(self.choose_globals_path)
+        b_follow = QPushButton("跟随地图")
+        b_follow.setObjectName("cfg")
+        b_follow.setFixedWidth(86)
+        b_follow.setToolTip("清除手动指定的路径，回到「跟随当前地图」模式")
+        b_follow.clicked.connect(self.follow_globals_mission)
+        dh.addWidget(k)
+        dh.addWidget(self.globals_path_label, 1)
+        dh.addWidget(b_open)
+        dh.addWidget(b_change)
+        dh.addWidget(b_follow)
+        lay.addWidget(dirrow)
+
+        self.globals_path_hint = QLabel("")
+        self.globals_path_hint.setObjectName("sub")
+        self.globals_path_hint.setWordWrap(True)
+        lay.addWidget(self.globals_path_hint)
+
+        # 搜索
+        self.globals_search = QLineEdit()
+        self.globals_search.setObjectName("cfgSearch")
+        self.globals_search.setPlaceholderText("搜索参数：中文名 / 键名（如 丧尸、Cleanup、留存）")
+        self.globals_search.setFixedHeight(28)
+        self.globals_search.setClearButtonEnabled(True)
+        self.globals_search.textChanged.connect(self._filter_globals_visual)
+        lay.addWidget(self.globals_search)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        holder = QWidget()
+        holder.setObjectName("cfgHolder")
+        holder.setAttribute(Qt.WA_StyledBackground, True)
+        self.globals_grid = QGridLayout(holder)
+        self.globals_grid.setContentsMargins(2, 2, 10, 8)
+        self.globals_grid.setHorizontalSpacing(12)
+        self.globals_grid.setVerticalSpacing(0)
+        scroll.setWidget(holder)
+        lay.addWidget(scroll, 1)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(6)
+        b_hint = QLabel("改的是服务端 <地图>/db/globals.xml，改动重启服务端后生效")
+        b_hint.setObjectName("sub")
+        foot.addWidget(b_hint)
+        foot.addStretch(1)
+        self.globals_count_label = QLabel("")
+        self.globals_count_label.setObjectName("docState")
+        foot.addWidget(self.globals_count_label)
+        lay.addLayout(foot)
+
+        self.globals_widgets = {}
+        self.globals_values = {}
+        self.globals_types = {}
+        self.globals_path = None
+        return page
+
+    def _globals_default_path(self):
+        """跟随当前地图：mpmissions/<地图>/db/globals.xml。"""
+        mission = (self.mission_combo.currentText() or "").strip() \
+            or str(self.cfg.get("mission", "") or "")
+        if not mission:
+            return None
+        return missions_root() / mission / "db" / "globals.xml"
+
+    def _globals_path(self):
+        over = str(self.cfg.get("globals_path") or "").strip()
+        if over:
+            return Path(over)
+        return self._globals_default_path()
+
+    def reload_globals(self, quiet=False):
+        p = self._globals_path()
+        self.globals_path = p
+        if p is None:
+            self.globals_state.setText("✘ 未选择地图")
+            self.globals_path_label.setText("（无）")
+            self.globals_path_hint.setText("当前没有可选地图：先在「CFG设置 → 更换地图」里选一个，或点「更换」手动指定 globals.xml。")
+            self._clear_globals_grid()
+            return
+        if not p.is_file():
+            self.globals_state.setText("✘ 文件不存在")
+            self.globals_path_label.setText(str(p))
+            self.globals_path_label.setToolTip(str(p))
+            self.globals_path_hint.setText("没有找到 %s：换一张地图，或点「更换」手动指定。" % p.name)
+            self._clear_globals_grid()
+            if not quiet:
+                self.log("GLOBALS :: 未找到 %s" % p)
+            return
+        self.globals_values, self.globals_types, _ = load_globals(p)
+        self.globals_path_label.setText(str(p))
+        self.globals_path_label.setToolTip(str(p))
+        self.globals_path_hint.setText("")
+        self._render_globals_fields()
+        if not quiet:
+            self.log("GLOBALS :: 已载入 %s（%d 个参数）" % (p.name, len(self.globals_values)))
+
+    def _clear_globals_grid(self):
+        if not hasattr(self, "globals_grid"):
+            return
+        while self.globals_grid.count():
+            it = self.globals_grid.takeAt(0)
+            w = it.widget()
+            if w:
+                w.setParent(None)
+        self.globals_widgets.clear()
+        if hasattr(self, "globals_count_label"):
+            self.globals_count_label.setText("")
+
+    def _make_globals_control(self, spec, val_str):
+        if spec.kind == "bool":
+            w = QCheckBox("启用" if val_str == "1" else "关闭")
+            w.setChecked(val_str == "1")
+            w.setToolTip(spec.hint)
+            w.toggled.connect(lambda checked, b=w: b.setText("启用" if checked else "关闭"))
+        elif spec.kind == "int":
+            w = QSpinBox()
+            w.setRange(int(spec.minimum), int(spec.maximum))
+            try:
+                w.setValue(int(val_str))
+            except (TypeError, ValueError):
+                pass
+            w.setToolTip(spec.hint)
+        else:  # float：0~1 损耗用两位小数，避免 0.82 被四舍五入成 0.8
+            w = QDoubleSpinBox()
+            w.setRange(spec.minimum, spec.maximum)
+            w.setDecimals(2)
+            w.setSingleStep(0.01)
+            try:
+                w.setValue(float(val_str))
+            except (TypeError, ValueError):
+                pass
+            w.setToolTip(spec.hint)
+        w.setObjectName("cfgInput")
+        return w
+
+    def _render_globals_fields(self):
+        if not hasattr(self, "globals_grid"):
+            return
+        if not hasattr(self, "_globals_hold"):
+            self._globals_hold = []
+        while self.globals_grid.count():
+            it = self.globals_grid.takeAt(0)
+            w = it.widget()
+            if w:
+                w.setParent(None)
+                self._globals_hold.append(w)
+        if not self.globals_widgets:
+            for spec in GLOBALS_FIELDS:
+                if spec.key in self.globals_values:
+                    self.globals_widgets[spec.key] = self._make_globals_control(
+                        spec, self.globals_values[spec.key])
+        g = self.globals_grid
+        for r in range(g.rowCount()):
+            g.setRowMinimumHeight(r, 0)
+        g.setColumnMinimumWidth(0, self.CFG_LABEL_MIN)
+        g.setColumnMinimumWidth(1, self.CFG_KEY_MIN)
+        g.setColumnMinimumWidth(2, self.CFG_CTRL_MIN)
+        g.setColumnStretch(4, 1)
+        g.setVerticalSpacing(2)
+        self.globals_rows = []
+        self.globals_heads = []
+        r = 0
+        for group in GLOBALS_GROUP_ORDER:
+            specs = [s for s in GLOBALS_FIELDS if s.group == group and s.key in self.globals_widgets]
+            if not specs:
+                continue
+            head = QWidget()
+            hh = QHBoxLayout(head)
+            hh.setContentsMargins(0, 10, 0, 4)
+            hh.setSpacing(8)
+            name = QLabel(group)
+            name.setObjectName("cfgGroup")
+            num = QLabel("%d 项" % len(specs))
+            num.setObjectName("cfgGroup")
+            hh.addWidget(name)
+            hh.addStretch(1)
+            hh.addWidget(num)
+            g.addWidget(head, r, 0, 1, 5)
+            self.globals_heads.append((head, group, num, len(specs)))
+            r += 1
+            for spec in specs:
+                cells = []
+                lab = ElideLabel(spec.label, Qt.TextElideMode.ElideRight)
+                lab.setObjectName("cfgLabel")
+                key = ElideLabel(spec.key, Qt.TextElideMode.ElideMiddle)
+                key.setObjectName("cfgKey")
+                ctrl = self.globals_widgets[spec.key]
+                tip = "%s\n%s" % (spec.key, spec.hint) if spec.hint else spec.key
+                for w in (lab, key, ctrl):
+                    w.setToolTip(tip)
+                g.addWidget(lab, r, 0)
+                g.addWidget(key, r, 1)
+                ctrl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+                ctrl.setFixedWidth(self.CFG_CTRL_MIN)
+                g.addWidget(ctrl, r, 2)
+                if spec.kind != "bool" and spec.unit:
+                    unit = QLabel(spec.unit)
+                    unit.setObjectName("cfgUnit")
+                    g.addWidget(unit, r, 3)
+                g.setRowMinimumHeight(r, self.CFG_ROW_H)
+                cells.extend([lab, key, ctrl])
+                hay = ("%s %s %s" % (spec.label, spec.key, spec.group)).lower()
+                self.globals_rows.append((cells, hay, group))
+                r += 1
+        self.globals_count_label.setText("共解析 %d 项" % len(self.globals_widgets))
+        self._filter_globals_visual(self.globals_search.text())
+
+    def _filter_globals_visual(self, text):
+        q = text.strip().lower()
+        hits = {}
+        for cells, hay, group in getattr(self, "globals_rows", []):
+            ok = (q in hay) if q else True
+            for w in cells:
+                w.setVisible(ok)
+            hits[group] = hits.get(group, 0) + (1 if ok else 0)
+        for head, group, num, total in getattr(self, "globals_heads", []):
+            n = hits.get(group, 0)
+            head.setVisible(n > 0)
+            num.setText("%d/%d 项" % (n, total) if q else "%d 项" % total)
+
+    def _ctl_globals_value(self, spec):
+        w = self.globals_widgets.get(spec.key)
+        if w is None:
+            return None
+        if spec.kind == "bool":
+            return "1" if w.isChecked() else "0"
+        if spec.kind == "int":
+            return str(w.value())
+        return "%g" % w.value()     # float：0.82 / 0.5 / 0，去掉多余尾零
+
+    def save_globals_visual(self, quiet=False):
+        p = self._globals_path()
+        if p is None or not p.is_file():
+            QMessageBox.information(
+                self, "NO FILE",
+                "没有可写入的 globals.xml。\n\n先选地图，或点「更换」手动指定。")
+            return False
+        updates = {}
+        for spec in GLOBALS_FIELDS:
+            if spec.key not in self.globals_widgets:
+                continue
+            newv = self._ctl_globals_value(spec)
+            if newv is not None and newv != self.globals_values.get(spec.key):
+                updates[spec.key] = newv
+        if not updates:
+            if not quiet:
+                self.log("GLOBALS :: 无改动，未写盘。")
+            return True
+        try:
+            save_globals(p, updates)
+            self.globals_values.update(updates)
+            self.log("GLOBALS :: 已写入 %d 项改动 → %s（已留 .bak）" % (len(updates), p.name))
+            for k in updates:
+                self.log("     %s = %s" % (k, updates[k]))
+            return True
+        except Exception as e:
+            QMessageBox.critical(self, "GLOBALS SAVE FAIL", str(e))
+            self.log("ERROR :: globals 保存失败：%s" % e)
+            return False
+
+    def choose_globals_path(self):
+        start = str(self.globals_path.parent) if self.globals_path and self.globals_path.parent.is_dir() \
+            else str(missions_root())
+        f, _ = QFileDialog.getOpenFileName(self, "选择 globals.xml", start, "globals.xml (*.xml);;所有文件 (*.*)")
+        if not f:
+            return
+        self.cfg["globals_path"] = f
+        self.save_config(quiet=True)
+        self.log("GLOBALS :: 已手动指定 %s" % f)
+        self.reload_globals()
+
+    def follow_globals_mission(self):
+        self.cfg.pop("globals_path", None)
+        self.save_config(quiet=True)
+        self.log("GLOBALS :: 已回到「跟随当前地图」模式")
+        self.reload_globals()
+
+    def open_globals_dir(self):
+        p = self.globals_path
+        if p is None or not p.parent.is_dir():
+            QMessageBox.information(self, "NO DIR", "还没有可用的 globals.xml 路径。")
+            return
+        try:
+            os.startfile(str(p.parent))
+        except OSError as e:
+            QMessageBox.warning(self, "OPEN FAIL", "无法打开目录：%s" % e)
+
     def _make_inedia_card(self, name, label, desc):
         card = QFrame()
         card.setObjectName("inediaCard")
@@ -5900,6 +6928,8 @@ class Launcher(QMainWindow):
             self.reload_player_saves()
         elif row == 6:                     # 丧尸难度：进入时重读配置并判定当前档位
             self.reload_inedia(quiet=True)
+        elif row == 7:                     # 经济参数：进入时按当前地图重读 db/globals.xml
+            self.reload_globals(quiet=True)
 
     def _on_cfg_mode(self, idx):
         if idx == 2:  # 更换地图：载入当前地图绑定的模组配置（无绑定则留空=默认）
@@ -5926,6 +6956,8 @@ class Launcher(QMainWindow):
         self._on_cfg_mode(1 if visual else 0)
 
     def update_status(self):
+        self._sync_status_visibility()
+        self._lan_status_cache = self._build_lan_status()
         self._update_env_row()
         mission = self.mission_combo.currentText().strip()
         # 当前地图：目录不存在时标红 + ✘，避免“环境都缺了地图还显示得好好的”
@@ -5971,45 +7003,66 @@ class Launcher(QMainWindow):
                 pdir,
                 "✔ 存在（若原本没有，已由本软件自动新建）" if prof_ok else "✘ 无法创建（服务端目录缺失或无写入权限）",
                 prof_name))
-        # 挂载模组：条目数 + 两端缺失统计（刷新后一眼看出少了什么）
+        # 挂载模组：客户端挂载数 / 服务端挂载数（服务端 = 通用模组在服务端 + 仅服务端模组）
         lbl_m = self.status_labels.get("mount")
         if lbl_m is not None:
-            ct, cb, cp, cn = self._mount_stats(self.mods_list, CLIENT_DIR, SERVER_DIR)
-            st_, sb, sp, sn = self._mount_stats(self.server_mods_list, SERVER_DIR, CLIENT_DIR)
-            lbl_m.setText("客 %d · 服 %d" % (ct, st_))
+            cli_cnt = self._mounted_count(self.mods_list, CLIENT_DIR)
+            srv_common = self._mounted_count(self.mods_list, SERVER_DIR)
+            srv_only = self._mounted_count(self.server_mods_list, SERVER_DIR)
+            srv_cnt = srv_common + srv_only
             if self.client_mode:
-                # 客户端模式只关心本机客户端模组齐不齐
+                # 客户端模式：本机只挂客户端，服务端模组数不统计
+                lbl_m.setText("客 %d 条" % cli_cnt)
                 miss_cli = [Path(str(r)).name for r in self.list_items(self.mods_list)
                             if not (CLIENT_DIR / Path(str(r)).name).is_dir()]
-                lbl_m.setText("客 %d 条" % ct)
                 lbl_m.setStyleSheet("color:#ffd24d;" if miss_cli else "")
                 lbl_m.setToolTip("客户端模式：只统计本机 DayZ 目录下已挂载的模组（%d 条）。%s"
-                                 % (ct, ("\n缺：%s" % "、".join(miss_cli)) if miss_cli else ""))
+                                 % (cli_cnt, ("\n缺：%s" % "、".join(miss_cli)) if miss_cli else ""))
             else:
-                bad = cp + cn + sp + sn
+                lbl_m.setText("客 %d · 服 %d" % (cli_cnt, srv_cnt))
+                # 通用模组在两端缺、或仅服务端模组缺失 → 黄
+                common_miss = [Path(str(r)).name for r in self.list_items(self.mods_list)
+                               if not (CLIENT_DIR / Path(str(r)).name).is_dir()
+                               or not (SERVER_DIR / Path(str(r)).name).is_dir()]
+                srv_miss = [Path(str(r)).name for r in self.list_items(self.server_mods_list)
+                            if not (SERVER_DIR / Path(str(r)).name).is_dir()]
+                bad = common_miss or srv_miss
                 lbl_m.setStyleSheet("color:#ffd24d;" if bad else "")
-                lbl_m.setToolTip(
-                    "模组：%d 条（两端齐全 %d / 缺一端 %d / 两端都缺 %d）\n"
-                    "服务端模组：%d 条（两端齐全 %d / 缺一端 %d / 两端都缺 %d）%s"
-                    % (ct, cb, cp, cn, st_, sb, sp, sn,
-                       "\n\n客户端目录不存在：%s" % CLIENT_DIR if not CLIENT_DIR.is_dir() else ""))
+                tip = ("客户端挂载 %d 条 · 服务端挂载 %d 条（通用模组 %d + 仅服务端模组 %d）"
+                       % (cli_cnt, srv_cnt, srv_common, srv_only))
+                if common_miss:
+                    tip += "\n通用模组缺目录：%s" % "、".join(common_miss)
+                if srv_miss:
+                    tip += "\n仅服务端模组缺目录：%s" % "、".join(srv_miss)
+                if not CLIENT_DIR.is_dir():
+                    tip += "\n\n客户端目录不存在：%s" % CLIENT_DIR
+                if not SERVER_DIR.is_dir():
+                    tip += "\n服务端目录不存在：%s" % SERVER_DIR
+                lbl_m.setToolTip(tip)
         running = self.server_proc is not None and self.server_proc.poll() is None
         if self.client_mode:
-            # 客户端模式：本机不开服，状态点/就绪行只反映「连哪台服务器」
-            self.status_labels["run"].setText("本机不开服")
+            # 客户端模式：运行状态/就绪行由互联查询结果驱动（点 ⟳ 查询）
+            st = getattr(self, "_client_server_status", None)
+            if not getattr(self, "_verifying", False):
+                run_lbl = self.status_labels.get("run")
+                if run_lbl is not None:
+                    if st is None:
+                        run_lbl.setText("未连接（点 ⟳ 查询）")
+                    elif st.get("verdict") == "ready":
+                        run_lbl.setText("运行中")
+                    elif st.get("verdict") == "loading":
+                        run_lbl.setText("启动中")
+                    elif st.get("verdict") in ("failed", "corrupt"):
+                        run_lbl.setText("启动失败")
+                    elif st.get("verdict") == "stopped":
+                        run_lbl.setText("未启动")
+                    else:
+                        run_lbl.setText("未连接")
             state, ready_txt, color = self._client_mode_state()
-            d = self.lan_combo.currentData() if hasattr(self, "lan_combo") else None
             lbl = self.status_labels.get("ready")
             if lbl is not None:
-                if isinstance(d, dict):
-                    lbl.setToolTip("已选中局域网服务器：%s\n%s:%s（%d/%d 人，地图 %s）\n\n"
-                                   "直接点「▶ 启动客户端」即可进服。"
-                                   % (d["name"], d["ip"], d["game_port"],
-                                      d["players"], d["maxplayers"], d["map"] or "?"))
-                else:
-                    lbl.setToolTip("客户端模式不检查本机服务端。\n"
-                                   "点「服务器状态」标题栏右侧 ⟳ 扫描局域网服务器，\n"
-                                   "或手动把 IP 改成服务器内网地址（如 192.168.1.5）。")
+                lbl.setToolTip("点「运行状态」右侧 ⟳ 向服务端启动器查询服务器状态。\n"
+                               "服务器世界加载完成后，这里会显示「可以启动客户端」。")
         else:
             self.status_labels["run"].setText(
                 "运行中 PID=%d" % self.server_proc.pid if running else "已停止")
@@ -6098,6 +7151,17 @@ class Launcher(QMainWindow):
             else:
                 none += 1
         return total, both, part, none
+
+    def _mounted_count(self, widget, root):
+        """统计某个挂载列表里，root 目录下真实存在的模组条目数（= 该端实际挂载数）。"""
+        n = 0
+        for i in range(widget.count()):
+            it = widget.item(i)
+            if it is None:
+                continue
+            if (root / Path(str(it.data(Qt.UserRole))).name).is_dir():
+                n += 1
+        return n
 
     def refresh_mod_marks(self):
         """按实际存在情况给条目打标记（仅客户端 / 仅服务端 / 两端均缺失）。"""
@@ -7031,6 +8095,9 @@ class Launcher(QMainWindow):
         返回 (ok, 目录, 是否本次新建)。任何“要用这个目录”的场合都调它：
         启动程序、点刷新、改输入框、换图绑定、启动服务端——参数与目录永远一致。
         """
+        # 客户端模式：本机不开服，profiles 是服务端专属目录，一律不创建
+        if getattr(self, "client_mode", False):
+            return False, SERVER_EXE.parent / self.resolve_profile_name(), False
         prof = self.resolve_profile_name()
         if not self.profiles_edit.text().strip():
             self.profiles_edit.setText(prof)        # 空值落成默认名，参数才不会是空字符串
@@ -7731,10 +8798,17 @@ class Launcher(QMainWindow):
 
     def build_client_cmd(self):
         mods = join_mods(self._live_mod_paths(self.mods_list, CLIENT_DIR, "客户端 DayZ"))
-        ip = self.ip_edit.text().strip() or "127.0.0.1"
-        port = self.port_edit.text().strip() or "2302"
         name = self.player_edit.text().strip() or "Player"
-        cmd = [str(CLIENT_EXE), "-connect=" + ip, "-port=" + port, "-name=" + name]
+        cmd = [str(CLIENT_EXE)]
+        if self.client_mode:
+            # 客户端模式：-connect=IP:PORT 直连进服（LAN 表选中/双击后已填好 IP:端口）
+            ip = self.ip_edit.text().strip() or "127.0.0.1"
+            port = self.port_edit.text().strip() or "2302"
+        else:
+            # 服务端模式：直连本机服务端
+            ip = "127.0.0.1"
+            port = self.port_edit.text().strip() or "2302"
+        cmd += ["-connect=%s:%s" % (ip, port), "-name=" + name]
         if mods:
             cmd.append("-mod=" + mods)
         return cmd
@@ -7799,7 +8873,8 @@ class Launcher(QMainWindow):
             return
         try:
             subprocess.run(["taskkill", "/IM", "DayZServer_x64.exe", "/F", "/T"],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True,
+                           creationflags=0x08000000)
             self.log("STOP :: 已结束 DayZServer_x64.exe 进程树。")
             self.server_proc = None
             self.server_launch_ts = 0.0
@@ -7895,7 +8970,7 @@ class Launcher(QMainWindow):
             self.log("CLIENT :: 用户选择仍然启动（预计会卡在加载界面）。")
             return self._client_mod_guard()
         if verdict != "ready":
-            self.log("CLIENT :: 服务端世界仍在加载，进服可能卡加载；建议等「客户端就绪 = 可以启动客户端」再进。")
+            self.log("CLIENT :: 服务端世界仍在加载，进服可能卡加载；建议等「服务端就绪 = 可以启动客户端」再进。")
         return self._client_mod_guard()
 
     def _client_mode_guard(self):
@@ -7904,16 +8979,15 @@ class Launcher(QMainWindow):
         port = self.port_edit.text().strip() or "2302"
         if not ip or ip in ("127.0.0.1", "localhost"):
             dlg = HackerDialog(
-                self, "还没填服务器地址",
+                self, "还没选服务器",
                 "现在是「客户端模式」，本机不开服，必须连局域网里那台服务器。\n\n"
-                "两种填法：\n"
-                "  · 点「服务器状态」标题栏右侧的 ⟳ 扫描局域网，选中一条即自动填 IP/端口\n"
-                "  · 手动把 IP 改成服务器的内网地址（如 192.168.1.5），端口一般是 2302\n\n"
+                "在「服务器状态」面板里点「LAN 服务器」右侧的 ⟳ 刷新，\n"
+                "双击列表里的服务器名即可直接进服（自动直连）。\n\n"
                 "仍按 127.0.0.1 启动吗？（本机没开服，会一直卡在连接中）",
                 ["仍然启动", "取消"], default_index=1)
             dlg.exec()
             if dlg.result_index != 0:
-                self.log("CLIENT :: 已取消（客户端模式未填服务器 IP）。")
+                self.log("CLIENT :: 已取消（客户端模式未选服务器）。")
                 return False
             self.log("CLIENT :: 用户选择按 127.0.0.1 启动（预期连不上）。")
         missing = [Path(str(r)).name for r in self.list_items(self.mods_list)

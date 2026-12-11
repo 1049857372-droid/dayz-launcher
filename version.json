@@ -1,13 +1,13 @@
 {
   "owner": "1049857372-droid",
   "repo": "dayz-launcher",
-  "tag": "v1.30.3",
-  "version": "1.30.3",
-  "asset_name": "DayZ-Launcher-v1.30.3.exe",
-  "url": "https://github.com/1049857372-droid/dayz-launcher/releases/download/v1.30.3/DayZ-Launcher-v1.30.3.exe",
-  "release_url": "https://github.com/1049857372-droid/dayz-launcher/releases/tag/v1.30.3",
+  "tag": "v1.30.10",
+  "version": "1.30.10",
+  "asset_name": "DayZ-Launcher-v1.30.10.exe",
+  "url": "https://github.com/1049857372-droid/dayz-launcher/releases/download/v1.30.10/DayZ-Launcher-v1.30.10.exe",
+  "release_url": "https://github.com/1049857372-droid/dayz-launcher/releases/tag/v1.30.10",
   "repo_url": "https://github.com/1049857372-droid/dayz-launcher",
-  "sha256": "5e59d6bea694527d6863c94f2161cb9b950e5c82efc81c61ce1ee22432ad0a6d",
-  "size": 25587691,
-  "notes": "丧尸难度三档独立 / 疼痛系统开关 / 界面换肤 / data 运行时化"
+  "sha256": "676d63516a3381af3354d04e13d1879e487483b9505277c567d2e1a7b59dfb70",
+  "size": 25651810,
+  "notes": "服务器状态面板重构 / LAN 表双击直连进服 / 自动客户端模式 / 挂载显示修复 / 经济参数页"
 }

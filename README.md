@@ -9,16 +9,16 @@ DayZ 私服整合包启动器（PySide6 单文件 GUI）。管理客户端/服�
 | 项 | 地址 |
 |---|---|
 | 最新版 Release | https://github.com/1049857372-droid/dayz-launcher/releases/latest |
-| 本版 exe 直链 | [DayZ-Launcher-v1.30.3.exe](https://github.com/1049857372-droid/dayz-launcher/releases/download/v1.30.3/DayZ-Launcher-v1.30.3.exe)（24.4 MB） |
+| 本版 exe 直链 | [DayZ-Launcher-v1.30.10.exe](https://github.com/1049857372-droid/dayz-launcher/releases/download/v1.30.10/DayZ-Launcher-v1.30.10.exe)（24.5 MB） |
 | 版本清单 | [`version.json`](version.json) |
 | 镜像（国内加速） | 在直链前加 `https://ghproxy.net/` 或 `https://gh-proxy.com/` |
 
 ```
-SHA256: 5e59d6bea694527d6863c94f2161cb9b950e5c82efc81c61ce1ee22432ad0a6d
-大小  : 25587691 字节
+SHA256: 676d63516a3381af3354d04e13d1879e487483b9505277c567d2e1a7b59dfb70
+大小  : 25651810 字节
 ```
 
-下载后核对：`certutil -hashfile DayZ-Launcher-v1.30.3.exe SHA256`。哈希不一致说明包不完整，不要运行。
+下载后核对：`certutil -hashfile DayZ-Launcher-v1.30.10.exe SHA256`。哈希不一致说明包不完整，不要运行。
 
 > **从 1.30.2 起可以在启动器里直接更新**：标题栏「↓ 检查更新」→ 发现新版变青色 → 点一下下载 → 自动校验 SHA256 → 自动替换重启。旧版会备份成 `<当前exe>.old`。
 >
@@ -28,8 +28,8 @@ SHA256: 5e59d6bea694527d6863c94f2161cb9b950e5c82efc81c61ce1ee22432ad0a6d
 
 - **自动更新**：标题栏按钮 + 启动 4 秒静默检查，多源轮询（jsDelivr → raw → 两个加速镜像），下载后校验 SHA256 再自替换重启
 - **模组管理**：`+ 链接模组文件夹` 用目录联接（junction）把 `@Mod` 同时挂到 `DayZ\` 与 `DayZServer\`，两端共用一份实体；删除只拆链接，实体不丢
-- **客户端模式**：本机只当客户端时勾选，不启动服务端、不读写 RPT、链接模组只建本机 `DayZ` 这一端，选择会被记住
-- **局域网发现**：`服务器状态` 标题栏 ⟳，用 Steam `A2S_INFO` 扫本网段，选中即回填 IP/端口
+- **客户端模式**：本机只当客户端时勾选，不启动服务端、不读写 RPT、链接模组只建本机 `DayZ` 这一端，选择会被记住；纯客户端机（无 DayZServer）首次打开自动进客户端模式，不创建任何服务端目录
+- **局域网互联**：服务端启动器监听 UDP 2305 应答就绪查询；客户端在「LAN 服务器」表点 ⟳ 自动发现（广播 + 网段扫），**双击服务器名直接直连进服**（`-connect=IP:PORT`），无需手动填 IP、无需游戏内选 LAN
 - **VPP 管理**：读写 `VPPAdminTools/Permissions/credentials.txt` 与 `SuperAdmins.txt`
 - **CFG 设置**：`serverDZ.cfg` 文档模式 + 可视化模式双视图，按字段渲控件，改动前自动备份
 - **玩家信息 / 存档**：解析 `mpmissions` 与 storage，检测存档与模组不匹配并可备份重建
@@ -68,6 +68,15 @@ $env:GITHUB_TOKEN = "ghp_xxx"      # 需要 repo 权限
 脚本会：打包 → 算 SHA256 → 写 `version.json` → commit + tag + push → 调 API 建 Release 并把 exe 作为附件上传。
 
 ## 更新日志
+
+### 1.30.10
+- **服务器状态面板按模式重构**：客户端模式只显示 环境 / 挂载模组数量 / IP / 端口 / LAN 服务器表；服务端模式显示 挂载模组(客·服) / 当前地图 / 环境 / 模组配置 / 运行状态 / 服务端就绪
+- **LAN 表双击直连进服**：客户端「LAN 服务器」表点 ⟳ 自动发现（UDP 广播 + /24 网段兜底，无需手填 IP，过滤本机与其它客户端机）；双击服务器名直接 `-connect=IP:PORT` 进服，选中后点「启动客户端」同样直连，不再需要进游戏选 LAN
+- **直连参数修正**：统一 `-connect=IP:PORT` 组合格式，修正此前端口漂移（2301/2302 错配）导致的「无法连接」
+- **自动客户端模式**：启动时未检测到服务端程序（DayZServer）→ 自动切客户端模式，且不创建任何服务端目录（profiles 等）；客户端模式 `ensure_profile_dir` 一律不建目录
+- **「客户端就绪」改名「服务端就绪」**：值仍为「可以启动客户端」，语义更准确
+- **挂载模组显示修复**：服务端挂载数改为「通用模组在服务端 + 仅服务端模组」，修复通用模组两端都挂时服务端仍显示 0 的问题（现显示「客 13 · 服 13」）
+- **新增「经济参数」页**（1.30.4 起）：`<地图>/db/globals.xml` 中央经济 30 参数可视化，跟随地图 / 可手动指定，逐行只改 value 属性、往返逐字节一致，保存自动备份
 
 ### 1.30.3
 - **丧尸难度三档独立**：中等档不再与休闲档共用参数（此前两档逐字节相同导致切换「没反应」），硬核/中等/休闲各自独立参数，切换即时生效
