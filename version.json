@@ -1,13 +1,13 @@
 {
   "owner": "1049857372-droid",
   "repo": "dayz-launcher",
-  "tag": "v1.30.2",
-  "version": "1.30.2",
-  "asset_name": "DayZ-Launcher-v1.30.2.exe",
-  "url": "https://github.com/1049857372-droid/dayz-launcher/releases/download/v1.30.2/DayZ-Launcher-v1.30.2.exe",
-  "release_url": "https://github.com/1049857372-droid/dayz-launcher/releases/tag/v1.30.2",
+  "tag": "v1.30.3",
+  "version": "1.30.3",
+  "asset_name": "DayZ-Launcher-v1.30.3.exe",
+  "url": "https://github.com/1049857372-droid/dayz-launcher/releases/download/v1.30.3/DayZ-Launcher-v1.30.3.exe",
+  "release_url": "https://github.com/1049857372-droid/dayz-launcher/releases/tag/v1.30.3",
   "repo_url": "https://github.com/1049857372-droid/dayz-launcher",
-  "sha256": "0f061e5d75236b7b32237dd318ab8e3d5e29d4fe1f6e6c30bd1964ea441844ca",
-  "size": 38204003,
-  "notes": "自动检查更新（Releases API 主源 + 镜像回落 + SHA256 校验 + 自替换重启）"
+  "sha256": "5e59d6bea694527d6863c94f2161cb9b950e5c82efc81c61ce1ee22432ad0a6d",
+  "size": 25587691,
+  "notes": "丧尸难度三档独立 / 疼痛系统开关 / 界面换肤 / data 运行时化"
 }

@@ -9,16 +9,16 @@ DayZ 私服整合包启动器（PySide6 单文件 GUI）。管理客户端/服�
 | 项 | 地址 |
 |---|---|
 | 最新版 Release | https://github.com/1049857372-droid/dayz-launcher/releases/latest |
-| 本版 exe 直链 | [DayZ-Launcher-v1.30.2.exe](https://github.com/1049857372-droid/dayz-launcher/releases/download/v1.30.2/DayZ-Launcher-v1.30.2.exe)（38 MB） |
+| 本版 exe 直链 | [DayZ-Launcher-v1.30.3.exe](https://github.com/1049857372-droid/dayz-launcher/releases/download/v1.30.3/DayZ-Launcher-v1.30.3.exe)（24.4 MB） |
 | 版本清单 | [`version.json`](version.json) |
 | 镜像（国内加速） | 在直链前加 `https://ghproxy.net/` 或 `https://gh-proxy.com/` |
 
 ```
-SHA256: a39bbea9ca827cbd470303b49088bf61c6ac6d27ef35baab2cbad1605fac4eea
-大小  : 38203422 字节
+SHA256: 5e59d6bea694527d6863c94f2161cb9b950e5c82efc81c61ce1ee22432ad0a6d
+大小  : 25587691 字节
 ```
 
-下载后核对：`certutil -hashfile DayZ-Launcher-v1.30.2.exe SHA256`。哈希不一致说明包不完整，不要运行。
+下载后核对：`certutil -hashfile DayZ-Launcher-v1.30.3.exe SHA256`。哈希不一致说明包不完整，不要运行。
 
 > **从 1.30.2 起可以在启动器里直接更新**：标题栏「↓ 检查更新」→ 发现新版变青色 → 点一下下载 → 自动校验 SHA256 → 自动替换重启。旧版会备份成 `<当前exe>.old`。
 >
@@ -55,7 +55,7 @@ SHA256: a39bbea9ca827cbd470303b49088bf61c6ac6d27ef35baab2cbad1605fac4eea
 ```powershell
 pip install PySide6 pyinstaller
 python -m PyInstaller 启动器.spec --noconfirm
-# 产物：dist\启动器.exe（单文件，约 38 MB）
+# 产物：dist\BM整合包启动器.exe（单文件，约 24.4 MB）
 ```
 
 ## 发版
@@ -68,6 +68,13 @@ $env:GITHUB_TOKEN = "ghp_xxx"      # 需要 repo 权限
 脚本会：打包 → 算 SHA256 → 写 `version.json` → commit + tag + push → 调 API 建 Release 并把 exe 作为附件上传。
 
 ## 更新日志
+
+### 1.30.3
+- **丧尸难度三档独立**：中等档不再与休闲档共用参数（此前两档逐字节相同导致切换「没反应」），硬核/中等/休闲各自独立参数，切换即时生效
+- **疼痛系统开关**：丧尸难度页新增 Inedia 疼痛通道开关，可关闭以避免与 Terje 医疗模组重复治疗
+- **界面换肤**：绿色终端风 → 琥珀色「博铭整合包启动器」暗色主题，三个功能树分类标题琥珀黄显示修正
+- **data 运行时化**：data 目录首次启动自动生成，不再需要外挂文件夹；profiles 优先扫描 `A_Profiles`
+- **体积优化**：exe 由 38 MB 精简到 24.4 MB（去 opengl32sw、精简 Qt 翻译与未用插件）
 
 ### 1.30.2
 - 新增**检查更新**：标题栏 `↓ 检查更新` 按钮，启动 4 秒后另有一次静默检查

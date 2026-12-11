@@ -35,278 +35,510 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QSize, QThread, Signal
-from PySide6.QtGui import QFont, QGuiApplication, QColor, QBrush
+from PySide6.QtCore import Qt, QTimer, QSize, QThread, Signal, QRectF
+from PySide6.QtGui import (
+    QFont, QGuiApplication, QColor, QBrush, QIcon,
+    QPainter, QPen, QPainterPath,
+)
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QLineEdit, QPushButton,
     QComboBox, QListWidget, QListWidgetItem, QFileDialog, QMessageBox,
     QVBoxLayout, QHBoxLayout, QGroupBox, QTextEdit, QPlainTextEdit,
-    QAbstractItemView, QFrame,
+    QAbstractItemView, QFrame, QSizePolicy,
     QTabWidget, QScrollArea, QCheckBox, QSpinBox, QDoubleSpinBox,
     QDialog, QDialogButtonBox, QFormLayout, QStackedWidget, QGridLayout,
     QButtonGroup, QListView, QTreeView, QMenu,
     QTableWidget, QTableWidgetItem, QHeaderView,
+    QTreeWidget, QTreeWidgetItem,
 )
 from PySide6.QtWidgets import QMessageBox as _QtMessageBox  # noqa: F401  (保留原类名供替换)
 
-APP_TITLE = "DAYZ // CONTROL TERMINAL"
+APP_TITLE = "BM整合包启动器"
 CONFIG_NAME = "launcher_config.json"
+
+
+def app_icon_path():
+    """应用图标路径：源码模式读 data/，onefile 打包后读 _MEIPASS 解包目录。"""
+    base = (Path(getattr(sys, "_MEIPASS", ".")) if getattr(sys, "frozen", False)
+            else Path(__file__).resolve().parent)
+    p = base / "启动器.ico"
+    return p if p.is_file() else None
 
 # ---------- 黑客终端风格 ----------
 STYLE = """
-QMainWindow, QWidget#central, QWidget#cfgHolder { background: #080c08; }
-QWidget#hackerbar { background: #0d160d; border: 1px solid #1d4d1d; border-radius: 3px; }
-QLabel { color: #7fe87f; font-size: 10pt; }
-QLabel#header { color: #39ff14; font-size: 18pt; font-weight: bold; font-family: Consolas, 'Microsoft YaHei'; letter-spacing: 1px; }
-QLabel#sub { color: #3f8f3f; font-size: 9pt; font-family: Consolas, 'Microsoft YaHei'; }
-QLabel#tag { color: #00d4ff; font-size: 9pt; font-family: Consolas, monospace; }
-QLabel#idval { color: #39ff14; font-size: 11pt; font-family: Consolas, monospace; font-weight: bold; }
-QLabel#warn { color: #ffb84d; font-size: 9pt; font-family: Consolas, 'Microsoft YaHei'; }
+/* ============================================================
+   博铭整合包启动器 / DAYZ // LAUNCHER   ——   design tokens
+   ------------------------------------------------------------
+   surface   0 #0a0b0e   窗口底（最深）
+             1 #101219   面板 / 卡片
+             2 #161a23   面板头 / 控件底
+             3 #1e232e   悬停
+   line      1 #242a36   常规 1px
+             2 #333b4a   强调 1px
+   text      0 #e8ebf2   主（近白，略冷）
+             1 #a0a8ba   次
+             2 #7b8399   弱（≥4.5:1）
+   accent    main #f0b429 · hover #ffd24d · dim #8a6a16
+   data      #35c2d4（次要强调 / 数值 / 链接）
+   state     ok  #3fbf8f · warn #f0b429 · bad #e5484d
+   ------------------------------------------------------------
+   规则（踩过的坑，别回退）：
+   1. 层次靠「表面明度阶梯」建立，不靠亮边框；边框一律 ≤ #333b4a。
+   2. 参考色只出现在 选中条 / 左栏竖条 / 主按钮 / 关键数值 / 状态点，
+      绝不做大面积填充，否则整屏全是重点 = 没有重点。
+   3. 危险操作常态低权重（灰字 + 暗红竖条），只有 hover/pressed 才显红。
+   4. 不用 QGraphicsDropShadowEffect 做霓虹辉光（暗底上只会糊成毛边，
+      并被 impeccable 的检测器判为 2022 式 AI slop）。
+   5. 悬停不改 padding：文字位移会被感知为「抖动」。
+   6. 中英混排正文用雅黑，等宽只留给日志 / 数值 / 标题。
+   ============================================================ */
 
-QGroupBox {
-    background: #0b120b;
-    border: 1px solid #1d4d1d;
-    border-radius: 3px;
-    margin-top: 22px;
-    padding: 18px 12px 10px 12px;
-    font-size: 10pt;
-    font-family: Consolas, 'Microsoft YaHei';
-    color: #39ff14;
+/* ---------- 基础字体分层 ---------- */
+QLabel, QPushButton, QCheckBox, QComboBox, QGroupBox, QMenu,
+QListWidget, QTableWidget, QLineEdit, QSpinBox, QDoubleSpinBox {
+    font-family: 'Microsoft YaHei UI', 'Microsoft YaHei', 'Segoe UI', sans-serif;
 }
-QGroupBox#modBox { margin-top: 16px; padding: 11px 8px 6px 8px; }
-QGroupBox#modBox::title { top: 2px; left: 8px; }
+
+QMainWindow, QWidget#central, QWidget#cfgHolder {
+    background: #0a0b0e;
+    color: #a0a8ba;
+}
+
+/* ---------- 顶栏：平坦表面 + 一条发丝线 ---------- */
+QWidget#hackerbar {
+    background: #0d0f15;
+    border: none;
+    /* 全窗口唯一一条「电源条」：左侧 4px 琥珀竖条，标题栏的签名元素。
+       只此一处，别处不再重复满高色块，否则整屏开始互相抢注意力。 */
+    border-left: 4px solid #f0b429;
+    border-bottom: 1px solid #2a3140;
+}
+
+QLabel {
+    color: #a0a8ba;
+    font-size: 10pt;
+    background: transparent;
+}
+QLabel#header {
+    color: #e8ebf2;
+    font-family: Consolas, 'Microsoft YaHei UI';
+    font-size: 13pt;
+    font-weight: bold;
+}
+QLabel#sub { color: #7b8399; font-size: 9pt; }
+QLabel#tag { color: #f0b429; font-size: 9pt; font-weight: bold; }
+QLabel#idval { color: #35c2d4; font-size: 11pt; font-weight: bold; }
+QLabel#warn { color: #f0b429; font-size: 9pt; }
+
+/* ---------- 分组框 ---------- */
+QGroupBox {
+    background: #101219;
+    border: 1px solid #242a36;
+    border-radius: 4px;
+    margin-top: 24px;
+    padding: 20px 12px 10px 12px;
+    font-size: 10pt;
+    color: #e8ebf2;
+}
+QGroupBox#modBox { margin-top: 18px; padding: 14px 8px 6px 8px; }
+QGroupBox#modBox::title { left: 10px; }
 QGroupBox::title {
     subcontrol-origin: margin;
     subcontrol-position: top left;
-    left: 12px;
-    top: 4px;
-    padding: 0 6px;
-    color: #39ff14;
+    left: 14px;
+    top: 6px;
+    padding: 0;
+    color: #e8ebf2;
     font-weight: bold;
 }
 
+/* ---------- 输入控件 ---------- */
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
-    background: #040804;
-    border: 1px solid #2a6b2a;
-    border-radius: 2px;
+    background: #0d1017;
+    border: 1px solid #242a36;
+    border-radius: 3px;
     padding: 5px 8px;
-    color: #39ff14;
-    font-family: Consolas, 'Microsoft YaHei';
-    selection-background-color: #1d6b1d;
+    color: #e8ebf2;
+    selection-background-color: #3d2f0d;
+    selection-color: #ffd24d;
 }
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus { border: 1px solid #39ff14; }
+QLineEdit:hover, QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {
+    border: 1px solid #333b4a;
+}
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
+    border: 1px solid #f0b429;
+    background: #12151d;
+}
+QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {
+    background: #0b0d12; border: 1px solid #1b1f28; color: #545b6b;
+}
 QComboBox::drop-down { border: none; width: 22px; }
-QComboBox QAbstractItemView { background: #040804; color: #7fe87f; selection-background-color: #145c14; }
+QComboBox QAbstractItemView {
+    background: #161a23; color: #d5dae6; border: 1px solid #333b4a;
+    selection-background-color: #2a220c; selection-color: #ffd24d;
+    outline: none;
+}
 
-QCheckBox { color: #7fe87f; font-family: Consolas, 'Microsoft YaHei'; spacing: 8px; }
-QCheckBox::indicator { width: 16px; height: 16px; background: #040804; border: 1px solid #2a6b2a; border-radius: 2px; }
-QCheckBox::indicator:checked { background: #1d6b1d; border: 1px solid #39ff14; }
+QCheckBox { color: #a0a8ba; spacing: 8px; }
+QCheckBox::indicator {
+    width: 14px; height: 14px;
+    background: #0d1017; border: 1px solid #333b4a; border-radius: 2px;
+}
+QCheckBox::indicator:hover { border: 1px solid #f0b429; }
+QCheckBox::indicator:checked { background: #f0b429; border: 1px solid #ffd24d; }
 
-QListWidget {
-    background: #040804;
-    border: 1px solid #2a6b2a;
-    border-radius: 2px;
+/* ---------- 列表 / 表格 / 文本区 ---------- */
+QListWidget, QTableWidget, QTextEdit, QPlainTextEdit {
+    background: #0c0e14;
+    border: 1px solid #242a36;
+    border-radius: 3px;
     padding: 4px;
-    color: #7fe87f;
-    font-family: Consolas, 'Microsoft YaHei';
+    color: #d5dae6;
 }
-QListWidget::item { padding: 4px 6px; }
-QListWidget::item:selected { background: #145c14; color: #b6ffb6; }
-
-QTableWidget {
-    background: #040804;
-    alternate-background-color: #060d06;
-    border: 1px solid #2a6b2a;
-    border-radius: 2px;
-    gridline-color: #102510;
-    color: #7fe87f;
-    font-family: Consolas, 'Microsoft YaHei';
-    selection-background-color: #145c14;
-    selection-color: #b6ffb6;
-}
-QTableWidget::item { padding: 3px 5px; }
-QTableWidget::item:selected { background: #145c14; color: #b6ffb6; }
-QHeaderView::section {
-    background: #0a160a;
-    color: #39ff14;
-    border: none;
-    border-right: 1px solid #102510;
-    border-bottom: 1px solid #1d4d1d;
-    padding: 5px 5px;
-    font-weight: bold;
-    font-family: Consolas, 'Microsoft YaHei';
-}
-QTableCornerButton::section { background: #0a160a; border: none; }
-
 QTextEdit, QPlainTextEdit {
-    background: #040804;
-    border: 1px solid #2a6b2a;
-    border-radius: 2px;
-    padding: 6px;
-    color: #6fdc6f;
-    font-family: Consolas, 'Microsoft YaHei';
+    padding: 8px 10px;
+    color: #98a2b3;
+    font-family: Consolas, 'Microsoft YaHei UI';
     font-size: 9pt;
 }
+QTableWidget {
+    alternate-background-color: #11151d;
+    gridline-color: #1b1f28;
+    selection-background-color: #1e232e;
+    selection-color: #ffd24d;
+}
+QListWidget::item {
+    padding: 5px 8px;
+    border-left: 2px solid transparent;
+    border-bottom: 1px solid #1b2029;
+}
+QListWidget::item:hover { background: #161a23; }
+QListWidget::item:selected {
+    background: #1e232e; color: #ffd24d; border-left: 2px solid #f0b429;
+}
+QTableWidget::item { padding: 3px 6px; }
+QTableWidget::item:selected { background: #1e232e; color: #ffd24d; }
+QHeaderView::section {
+    background: #161a23;
+    color: #7b8399;
+    border: none;
+    border-right: 1px solid #1b1f28;
+    border-bottom: 1px solid #242a36;
+    padding: 6px 6px;
+    font-weight: bold;
+}
+QTableCornerButton::section { background: #161a23; border: none; }
 
+/* ---------- 通用按钮 ---------- */
 QPushButton {
-    background: #0b1a0b;
-    border: 1px solid #2a6b2a;
-    border-radius: 2px;
+    background: #161a23;
+    border: 1px solid #2b3240;
+    border-radius: 3px;
     padding: 7px 14px;
-    color: #7fe87f;
+    color: #c9d0de;
     font-size: 10pt;
-    font-family: Consolas, 'Microsoft YaHei';
 }
-QPushButton:hover { background: #123d12; border: 1px solid #39ff14; color: #b6ffb6; }
-QPushButton:pressed { background: #1d6b1d; }
-QPushButton#primary { background: #123d12; border: 1px solid #39ff14; color: #39ff14; font-weight: bold; }
-QPushButton#primary:hover { background: #39ff14; color: #040804; }
-QPushButton#danger { background: #2a0a0a; border: 1px solid #a33; color: #ff6b6b; font-weight: bold; }
-QPushButton#danger:hover { background: #ff2e2e; color: #040804; border: 1px solid #ff2e2e; }
-QPushButton#scan { background: #0a1a26; border: 1px solid #00d4ff; color: #00d4ff; }
-QPushButton#scan:hover { background: #00d4ff; color: #040804; }
-QPushButton#cfg { background: #1a1405; border: 1px solid #d4a800; color: #ffd84d; }
-QPushButton#cfg:hover { background: #d4a800; color: #040804; }
+QPushButton:hover { background: #1e232e; border: 1px solid #3d4657; color: #e8ebf2; }
+QPushButton:pressed { background: #f0b429; border: 1px solid #ffd24d; color: #14100a; }
+QPushButton:disabled { background: #0b0d12; border: 1px solid #1b1f28; color: #4e5565; }
 
-QTabWidget::pane { border: 1px solid #1d4d1d; background: #080c08; top: -1px; }
+QPushButton#primary {
+    background: #f0b429; border: 1px solid #ffd24d; color: #14100a; font-weight: bold;
+}
+QPushButton#primary:hover { background: #ffd24d; border: 1px solid #ffe680; }
+QPushButton#primary:pressed { background: #c9941f; border: 1px solid #ffd24d; }
+QPushButton#primary:disabled { background: #1b1f28; border: 1px solid #242a36; color: #4e5565; }
+
+QPushButton#danger {
+    background: #1a0e10; border: 1px solid #4a2126; color: #d8a8ac;
+}
+QPushButton#danger:hover { background: #241216; border: 1px solid #e5484d; color: #ffb3b7; }
+QPushButton#danger:pressed { background: #e5484d; border: 1px solid #ff7a7e; color: #1a0507; }
+
+QPushButton#scan {
+    background: #1c1708; border: 1px solid #4a3a10; color: #f0b429;
+}
+QPushButton#scan:hover { background: #2a220c; border: 1px solid #f0b429; color: #ffd24d; }
+QPushButton#scan:pressed { background: #f0b429; border: 1px solid #ffd24d; color: #14100a; }
+
+QPushButton#cfg {
+    background: #161a23; border: 1px solid #2b3240; color: #8fd8e2;
+}
+QPushButton#cfg:hover { background: #1e232e; border: 1px solid #35c2d4; color: #c9f2f7; }
+QPushButton#cfg:pressed { background: #35c2d4; border: 1px solid #7fe3ef; color: #04181c; }
+
+QPushButton:checked { background: #2a220c; border: 1px solid #f0b429; color: #ffd24d; }
+
+/* ---------- 标签页 ---------- */
+QTabWidget::pane { border: 1px solid #242a36; background: #0c0e14; top: -1px; }
 QTabBar::tab {
-    background: #0b120b; color: #3f8f3f; border: 1px solid #1d4d1d;
-    padding: 8px 20px; font-family: Consolas, 'Microsoft YaHei'; font-size: 10pt;
+    background: transparent; color: #7b8399;
+    border: none; border-bottom: 2px solid transparent;
+    padding: 8px 18px; font-size: 10pt;
 }
-QTabBar::tab:selected { background: #123d12; color: #39ff14; border-bottom-color: #123d12; font-weight: bold; }
-QTabBar::tab:hover { color: #b6ffb6; }
+QTabBar::tab:hover { color: #c9d0de; }
+QTabBar::tab:selected {
+    color: #f0b429; border-bottom: 2px solid #f0b429; font-weight: bold;
+}
 
-QScrollBar:vertical { background: #080c08; width: 9px; margin: 0; }
-QScrollBar::handle:vertical { background: #2a6b2a; border-radius: 0; min-height: 20px; }
-QScrollBar::handle:vertical:hover { background: #39ff14; }
+/* ---------- 滚动条 ---------- */
+QScrollBar:vertical { background: transparent; width: 10px; margin: 0; }
+QScrollBar::handle:vertical {
+    background: #2b3240; min-height: 28px; border-radius: 5px;
+}
+QScrollBar::handle:vertical:hover { background: #3d4657; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
-QScrollBar:horizontal { background: #080c08; height: 9px; }
-QScrollBar::handle:horizontal { background: #2a6b2a; min-width: 20px; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+QScrollBar:horizontal { background: transparent; height: 10px; margin: 0; }
+QScrollBar::handle:horizontal {
+    background: #2b3240; min-width: 28px; border-radius: 5px;
+}
+QScrollBar::handle:horizontal:hover { background: #3d4657; }
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: transparent; }
 
-/* ---- 分组导航 / 字段表格 ---- */
-QListWidget#groupList { background: #040804; border: 1px solid #1d4d1d; border-radius: 2px; }
-QListWidget#groupList::item { padding: 8px 10px; color: #3f8f3f; border-bottom: 1px solid #102510; }
-QListWidget#groupList::item:selected { background: #123d12; color: #39ff14; border-left: 3px solid #39ff14; font-weight: bold; }
-QLabel#fieldLabel { color: #3f8f3f; font-size: 9pt; font-family: Consolas, 'Microsoft YaHei'; }
-QLabel#fieldLabel:disabled { color: #2a5a2a; }
-QPushButton:checked { background: #123d12; border: 1px solid #39ff14; color: #39ff14; }
-QTextEdit#docView { font-family: Consolas, monospace; font-size: 9pt; color: #7fe87f; }
+/* ---------- 分组导航 / 字段 ---------- */
+QListWidget#groupList { background: #0c0e14; border: 1px solid #242a36; }
+QListWidget#groupList::item {
+    padding: 8px 10px; color: #7b8399; border-bottom: 1px solid #171b23;
+}
+QListWidget#groupList::item:hover { background: #161a23; color: #c9d0de; }
+QListWidget#groupList::item:selected {
+    background: #1e232e; color: #ffd24d; border-left: 3px solid #f0b429; font-weight: bold;
+}
+QLabel#fieldLabel { color: #7b8399; font-size: 9pt; }
+QLabel#fieldLabel:disabled { color: #4e5565; }
+QTextEdit#docView {
+    font-family: Consolas, 'Microsoft YaHei UI'; font-size: 9pt; color: #98a2b3;
+}
 
-/* ---- 黑客风弹窗（替换原生白底消息框） ---- */
-QDialog#hackerDlg { background: #080c08; }
-QLabel#dlgTitle { color: #39ff14; font-size: 12pt; font-weight: bold; font-family: Consolas, 'Microsoft YaHei'; }
-QLabel#dlgBody { color: #a8e8a8; font-size: 10pt; font-family: Consolas, 'Microsoft YaHei'; }
-QFrame#dlgLine { color: #1d4d1d; background: #1d4d1d; max-height: 1px; }
-QMessageBox { background: #080c08; }
-QMessageBox QLabel { color: #a8e8a8; }
+/* ---------- 弹窗 ---------- */
+QDialog#hackerDlg { background: #101219; border: 1px solid #333b4a; }
+QLabel#dlgTitle { color: #e8ebf2; font-size: 11.5pt; font-weight: bold; }
+QLabel#dlgBody { color: #a0a8ba; font-size: 10pt; }
+QFrame#dlgLine { color: #242a36; background: #242a36; max-height: 1px; border: none; }
+QMessageBox { background: #101219; }
+QMessageBox QLabel { color: #a0a8ba; }
+QToolTip {
+    background: #161a23; color: #d5dae6; border: 1px solid #333b4a;
+    padding: 6px 8px;
+}
 
-/* ---- 旧版软件同款面板 / 控件（框框对齐） ---- */
-QFrame#panel { background: #08110b; border: 1px solid #12341f; }
-QFrame#panel:hover { border: 1px solid #175332; }
-QFrame#panelHead { background: #0e1d14; border: 0px; border-bottom: 1px solid #12341f; }
-QLabel#panelTitle { color: #3bff8b; font-weight: bold; letter-spacing: 1px; font-size: 10pt; }
-QLabel#panelHint { color: #4c8064; font-size: 9pt; }
+QMenu {
+    background: #161a23; color: #c9d0de; border: 1px solid #333b4a; padding: 4px;
+}
+QMenu::item { padding: 6px 20px; border-radius: 2px; }
+QMenu::item:selected { background: #2a220c; color: #ffd24d; }
+QMenu::item:checked { color: #f0b429; }
+QMenu::separator { height: 1px; background: #242a36; margin: 4px 8px; }
+
+/* ---------- 面板（Panel 组件） ---------- */
+QFrame#panel { background: #101219; border: 1px solid #242a36; border-radius: 4px; }
+QFrame#panel:hover { border: 1px solid #242a36; }
+QFrame#panelHead {
+    background: #161a23;
+    border: none;
+    border-bottom: 1px solid #242a36;
+}
+QLabel#panelTitle { color: #e8ebf2; font-weight: bold; font-size: 10pt; }
+QLabel#panelHint { color: #7b8399; font-size: 8.5pt; }
 QFrame#panelBody { background: transparent; border: 0px; }
+
+/* ---------- 左栏三大键 ---------- */
 QPushButton#railBtn {
-    text-align: left; padding: 12px 14px; border: 1px solid #12341f;
-    background: #08110b; color: #b7f5ce; font-weight: bold; letter-spacing: 2px; font-size: 11pt;
+    text-align: left;
+    padding: 0 14px 0 16px;
+    border: 1px solid #242a36;
+    border-left: 3px solid #333b4a;
+    border-radius: 3px;
+    background: #131620;
+    color: #e8ebf2;
+    font-weight: bold;
+    font-size: 10.5pt;
 }
-QPushButton#railBtn:hover { background: #143726; border: 1px solid #2ee07a; color: #eafff0; padding-left: 17px; }
-QPushButton#railBtn:pressed { background: #2ee07a; border: 1px solid #6bffae; color: #04140a; padding-left: 17px; }
+QPushButton#railBtn:hover {
+    background: #1e232e; border: 1px solid #3d4657; border-left: 3px solid #f0b429;
+    color: #ffffff;
+}
+QPushButton#railBtn:pressed {
+    background: #f0b429; border: 1px solid #ffd24d; border-left: 3px solid #ffd24d;
+    color: #14100a;
+}
+QPushButton#railBtn[variant="primary"] {
+    border-left: 3px solid #f0b429;
+    color: #ffd24d;
+}
+QPushButton#railBtn[variant="danger"] {
+    border-left: 3px solid #6d2a2f;
+    color: #d8c7c9;
+}
+QPushButton#railBtn:disabled {
+    background: #0c0e13;
+    border: 1px solid #1b1f28;
+    border-left: 3px solid #1b1f28;
+    color: #4e5565;
+}
+/* 悬停 / 按下必须写在 variant 之后：QSS 同位优先级靠「后写的赢」，
+   否则 primary/danger 会把 hover 整条盖掉（表现就是「点了没反应」）。 */
+QPushButton#railBtn[variant="primary"]:hover {
+    background: #1e232e; border: 1px solid #3d4657; border-left: 3px solid #ffd24d;
+    color: #ffffff;
+}
+QPushButton#railBtn[variant="primary"]:pressed {
+    background: #f0b429; border: 1px solid #ffd24d; border-left: 3px solid #ffd24d;
+    color: #14100a;
+}
+QPushButton#railBtn[variant="danger"]:hover {
+    background: #241216; border: 1px solid #4a2126; border-left: 3px solid #e5484d;
+    color: #ffb3b7;
+}
+QPushButton#railBtn[variant="danger"]:pressed {
+    background: #e5484d; border: 1px solid #ff7a7e; border-left: 3px solid #ff7a7e;
+    color: #1a0507;
+}
+
 QPushButton#railRefresh {
-    text-align: left; padding: 5px 14px; border: 1px solid #12341f;
-    background: #08110b; color: #b7f5ce; font-weight: bold; letter-spacing: 1px; font-size: 10pt;
+    text-align: left; padding: 5px 14px; border: 1px solid #242a36;
+    background: #131620; color: #a0a8ba; font-weight: bold; font-size: 10pt;
 }
-QPushButton#railRefresh:hover { background: #12281b; border: 1px solid #1e7a48; color: #3bff8b; }
-QPushButton#railBtn[variant="primary"] { border: 1px solid #1e9a58; background: #0a2415; color: #3bff8b; }
-QPushButton#railBtn[variant="danger"] { border: 1px solid #8c2130; background: #210c10; color: #ff8a97; }
-QPushButton#railBtn:disabled { background: #050a05; border: 1px solid #0c1c10; color: #22422c; }
-/* 悬停 / 按下必须写在 variant 之后：QSS 里同位优先级靠“后写的赢”，
-   否则 primary/danger 会把 hover 整条盖掉（表现就是“点了没反应”）。 */
-QPushButton#railBtn[variant="primary"]:hover { background: #1b4a2f; border: 1px solid #6bffae; color: #eafff0; }
-QPushButton#railBtn[variant="primary"]:pressed { background: #6bffae; border: 1px solid #d8ffe8; color: #04140a; }
-QPushButton#railBtn[variant="danger"]:hover { background: #3a1116; border: 1px solid #ff5f6d; color: #ffd0d5; }
-QPushButton#railBtn[variant="danger"]:pressed { background: #ff5f6d; border: 1px solid #ffb3ba; color: #140406; }
-/* 面板标题栏里的小圆按钮（服务器状态 → 扫描局域网） */
+QPushButton#railRefresh:hover { background: #1e232e; border: 1px solid #3d4657; color: #e8ebf2; }
+
+/* 面板标题栏里的小方按钮（服务器状态 → 扫描局域网） */
 QPushButton#panelMini {
-    border: 1px solid #1e7a48; background: #0a2415; color: #3bff8b;
-    font-size: 11pt; font-weight: bold; padding: 0; letter-spacing: 0;
+    border: 1px solid #2b3240; background: #1e232e; color: #c9d0de;
+    font-size: 11pt; font-weight: bold; padding: 0; border-radius: 3px;
 }
-QPushButton#panelMini:hover { background: #2ee07a; border: 1px solid #6bffae; color: #04140a; }
-QPushButton#panelMini:pressed { background: #6bffae; border: 1px solid #d8ffe8; color: #04140a; }
-QPushButton#panelMini:disabled { background: #050a05; border: 1px solid #0c1c10; color: #22422c; }
+QPushButton#panelMini:hover { background: #f0b429; border: 1px solid #ffd24d; color: #14100a; }
+QPushButton#panelMini:pressed { background: #c9941f; border: 1px solid #ffd24d; color: #14100a; }
+QPushButton#panelMini:disabled { background: #0b0d12; border: 1px solid #1b1f28; color: #4e5565; }
+
 /* 服务器状态下方的局域网服务器下拉 */
 QComboBox#statCombo {
-    background: #020402; border: 1px solid #12341f; color: #b7f5ce;
+    background: #0d1017; border: 1px solid #242a36; color: #a0a8ba;
     font-size: 9pt; padding: 1px 4px; min-height: 18px; max-height: 20px;
+    border-radius: 3px;
 }
-QComboBox#statCombo:hover { border: 1px solid #1e7a48; }
-QComboBox#statCombo:focus { border: 1px solid #3bff8b; }
+QComboBox#statCombo:hover { border: 1px solid #333b4a; }
+QComboBox#statCombo:focus { border: 1px solid #f0b429; }
 QComboBox#statCombo QAbstractItemView {
-    background: #020402; color: #b7f5ce; border: 1px solid #1e7a48;
-    selection-background-color: #17402a; selection-color: #3bff8b;
+    background: #161a23; color: #d5dae6; border: 1px solid #333b4a;
+    selection-background-color: #2a220c; selection-color: #ffd24d;
 }
-/* 客户端模式开关（功能列表上方） */
+
+/* 客户端模式开关（标题栏右侧） */
 QPushButton#modeToggle {
-    text-align: left; padding: 0 10px; border: 1px solid #12341f;
-    background: #08110b; color: #7fbf9a; font-weight: bold; letter-spacing: 1px; font-size: 10pt;
+    text-align: left; padding: 0 10px; border: 1px solid #2b3240;
+    background: #161a23; color: #a0a8ba; font-weight: bold; font-size: 10pt;
 }
-QPushButton#modeToggle:hover { background: #12281b; border: 1px solid #1e7a48; color: #3bff8b; }
-QPushButton#modeToggle:checked { background: #0a2a3a; border: 1px solid #00d4ff; color: #7fe9ff; }
-QPushButton#modeToggle:checked:hover { background: #0f3a50; border: 1px solid #6be6ff; color: #d8f9ff; }
-QPushButton#modeToggle:checked:pressed { background: #00d4ff; border: 1px solid #a8f2ff; color: #04140a; }
-/* 标题栏里的紧凑版（客户端模式 + 刷新环境），26px 高、文字居中 */
+QPushButton#modeToggle:hover { background: #1e232e; border: 1px solid #3d4657; color: #e8ebf2; }
+QPushButton#modeToggle:checked {
+    background: #1c1708; border: 1px solid #f0b429; color: #ffd24d;
+}
+QPushButton#modeToggle:checked:hover { background: #2a220c; border: 1px solid #ffd24d; color: #ffe680; }
+QPushButton#modeToggle:checked:pressed { background: #f0b429; border: 1px solid #ffd24d; color: #14100a; }
 QPushButton#modeToggle[place="top"] {
-    text-align: center; padding: 0 12px; font-size: 9pt; letter-spacing: 0;
-    border: 1px solid #12341f; background: #08110b; color: #b7f5ce;
+    text-align: center; padding: 0 12px; font-size: 9pt;
+    border: 1px solid #2b3240; background: #161a23; color: #a0a8ba;
 }
-QPushButton#modeToggle[place="top"]:hover { background: #12281b; border: 1px solid #1e7a48; color: #3bff8b; }
-QPushButton#modeToggle[place="top"]:pressed { background: #1e7a48; border: 1px solid #3bff8b; color: #04140a; }
-QPushButton#modeToggle[place="top"]:checked { background: #0a2a3a; border: 1px solid #00d4ff; color: #7fe9ff; }
-QPushButton#modeToggle[place="top"]:checked:hover { background: #0f3a50; border: 1px solid #6be6ff; color: #d8f9ff; }
-QPushButton#modeToggle[place="top"]:checked:pressed { background: #00d4ff; border: 1px solid #a8f2ff; color: #04140a; }
+QPushButton#modeToggle[place="top"]:hover {
+    background: #1e232e; border: 1px solid #3d4657; color: #e8ebf2;
+}
+QPushButton#modeToggle[place="top"]:pressed {
+    background: #333b4a; border: 1px solid #55607a; color: #ffffff;
+}
+QPushButton#modeToggle[place="top"]:checked {
+    background: #1c1708; border: 1px solid #f0b429; color: #ffd24d; font-weight: bold;
+}
+QPushButton#modeToggle[place="top"]:checked:hover {
+    background: #2a220c; border: 1px solid #ffd24d; color: #ffe680;
+}
+QPushButton#modeToggle[place="top"]:checked:pressed {
+    background: #f0b429; border: 1px solid #ffd24d; color: #14100a;
+}
+
+/* 标题栏功能键 */
 QPushButton#topBtn {
-    border: 1px solid #1e7a48; background: #0a2415; color: #3bff8b;
-    font-size: 9pt; font-weight: bold; padding: 0 12px; letter-spacing: 1px;
+    border: 1px solid #2b3240; background: #161a23; color: #c9d0de;
+    font-size: 9pt; padding: 0 12px; border-radius: 3px;
 }
-QPushButton#topBtn:hover { background: #143726; border: 1px solid #2ee07a; color: #eafff0; }
-QPushButton#topBtn:pressed { background: #2ee07a; border: 1px solid #6bffae; color: #04140a; }
-QPushButton#topBtn:disabled { background: #050a05; border: 1px solid #0c1c10; color: #22422c; }
-QPushButton#topBtn[new="1"] { border: 1px solid #00d4ff; background: #0a2a3a; color: #7fe9ff; }
-QPushButton#topBtn[new="1"]:hover { background: #0f3a50; border: 1px solid #6be6ff; color: #d8f9ff; }
-QPushButton#topBtn[new="1"]:pressed { background: #00d4ff; border: 1px solid #a8f2ff; color: #04140a; }
-QPushButton#subTab { background: transparent; border: 1px solid #12341f; color: #6baf88; padding: 6px 16px; letter-spacing: 1px; }
-QPushButton#subTab:hover { color: #3bff8b; border: 1px solid #1e7a48; }
-QPushButton#subTab:checked { background: #17402a; border: 1px solid #1e9a58; color: #3bff8b; font-weight: bold; }
-QListWidget#funcList { background: #020402; border: 1px solid #0c1f14; padding: 4px; }
-QListWidget#funcList::item { padding: 7px 8px; border-left: 2px solid transparent; }
-QListWidget#funcList::item:hover { background: #12281b; }
-QListWidget#funcList::item:selected { background: #17402a; color: #3bff8b; border-left: 2px solid #3bff8b; }
-QLabel#statLabel { color: #4c8064; font-size: 9pt; }
-QLabel#statValue { color: #b7f5ce; font-size: 9pt; }
-QLineEdit#statEdit { background: #020402; border: 1px solid #12341f; color: #b7f5ce; padding: 2px 6px; font-size: 9pt; max-height: 22px; }
-QLabel#cfgGroup { color: #1e9a58; letter-spacing: 2px; font-weight: bold; font-size: 10pt; }
-QLabel#cfgLabel { color: #b7f5ce; font-size: 9pt; }
-QLabel#cfgKey { color: #4c8064; font-size: 9pt; }
-QLabel#cfgUnit { color: #4c8064; font-size: 9pt; }
+QPushButton#topBtn:hover { background: #1e232e; border: 1px solid #3d4657; color: #e8ebf2; }
+QPushButton#topBtn:pressed { background: #f0b429; border: 1px solid #ffd24d; color: #14100a; }
+QPushButton#topBtn:disabled { background: #0b0d12; border: 1px solid #1b1f28; color: #4e5565; }
+QPushButton#topBtn[new="1"] {
+    border: 1px solid #f0b429; background: #1c1708; color: #ffd24d; font-weight: bold;
+}
+QPushButton#topBtn[new="1"]:hover { background: #2a220c; border: 1px solid #ffd24d; color: #ffe680; }
+QPushButton#topBtn[new="1"]:pressed { background: #f0b429; color: #14100a; }
+
+/* 子页签 */
+QPushButton#subTab {
+    background: transparent; border: 1px solid #242a36; color: #7b8399;
+    padding: 6px 16px; border-radius: 3px;
+}
+QPushButton#subTab:hover { color: #c9d0de; border: 1px solid #3d4657; background: #161a23; }
+QPushButton#subTab:checked {
+    background: #2a220c; border: 1px solid #f0b429; color: #ffd24d; font-weight: bold;
+}
+
+/* 功能列表（可折叠树） */
+QTreeWidget#funcList { background: #0c0e14; border: 1px solid #242a36; padding: 4px; }
+QTreeWidget#funcList::branch { image: none; }          /* 折叠箭头用文字三角，去掉系统箭头 */
+/* 注意：这里不能写 color —— QSS 的 color 会覆盖 item 的 setForeground，
+   导致分类标题的琥珀黄被冲成白灰。文字颜色统一由 item.setForeground 控制。 */
+QTreeWidget#funcList::item {
+    padding: 8px 10px; border-left: 2px solid transparent;
+}
+QTreeWidget#funcList::item:hover { background: #161a23; }
+QTreeWidget#funcList::item:selected {
+    background: #1e232e; color: #ffd24d; border-left: 2px solid #f0b429; font-weight: bold;
+}
+/* 客户端模式下用不到的服务端功能：置灰且不吃 hover */
+QTreeWidget#funcList::item:disabled { color: #3b4250; background: transparent; }
+QTreeWidget#funcList::item:disabled:hover { background: transparent; color: #3b4250; }
+
+/* 状态行 */
+QLabel#statLabel { color: #7b8399; font-size: 9pt; }
+QLabel#statValue { color: #d5dae6; font-size: 9pt; }
+QLineEdit#statEdit {
+    background: #0d1017; border: 1px solid #242a36; color: #35c2d4;
+    padding: 2px 6px; font-size: 9pt; max-height: 22px; border-radius: 3px;
+}
+QLineEdit#statEdit:focus { border: 1px solid #f0b429; background: #12151d; }
+
+/* CFG 页 */
+QLabel#cfgGroup { color: #f0b429; font-weight: bold; font-size: 10pt; }
+QLabel#cfgLabel { color: #c9d0de; font-size: 9pt; }
+QLabel#cfgKey { color: #7b8399; font-size: 9pt; }
+QLabel#cfgUnit { color: #7b8399; font-size: 9pt; padding-left: 2px; }
+QWidget#cfgHolder { background: #0a0b0e; }
 QLineEdit#cfgInput, QSpinBox#cfgInput, QDoubleSpinBox#cfgInput, QComboBox#cfgInput {
-    background: #020402; border: 1px solid #0f4a2a; color: #b7f5ce; padding: 2px 8px; min-height: 20px;
+    background: #0d1017; border: 1px solid #242a36; color: #e8ebf2;
+    padding: 2px 8px; min-height: 20px; border-radius: 3px;
 }
 QLineEdit#cfgInput:focus, QSpinBox#cfgInput:focus, QDoubleSpinBox#cfgInput:focus, QComboBox#cfgInput:focus {
-    border: 1px solid #3bff8b; background: #05100a;
+    border: 1px solid #f0b429; background: #12151d;
 }
-QLineEdit#cfgSearch { background: #020402; border: 1px solid #0f4a2a; color: #b7f5ce; padding: 0 10px; }
-QLineEdit#cfgSearch:focus { border: 1px solid #3bff8b; background: #05100a; }
-QLabel#docState { color: #4c8064; font-size: 9pt; }
-QFrame#inediaCard { background: #050c07; border: 1px solid #12341f; }
-QFrame#inediaCard[on="1"] { background: #0a2415; border: 1px solid #3bff8b; }
-QLabel#inediaTitle { color: #3bff8b; font-size: 12pt; font-weight: bold; letter-spacing: 2px; }
-QLabel#inediaDesc { color: #6baf88; font-size: 9pt; }
-QLabel#inediaKey { color: #b7f5ce; font-size: 9pt; }
-QLabel#inediaBadge { color: #ffcf4d; font-size: 9pt; font-weight: bold; }
-QPushButton#inediaApply { border: 1px solid #1e9a58; background: #0a2415; color: #3bff8b; padding: 5px 0; letter-spacing: 1px; }
-QPushButton#inediaApply:hover { background: #17402a; border: 1px solid #3bff8b; }
-QPushButton#inediaApply:disabled { border: 1px solid #0c1c10; background: #050a05; color: #22422c; }
+QLineEdit#cfgSearch {
+    background: #0d1017; border: 1px solid #242a36; color: #e8ebf2;
+    padding: 0 10px; border-radius: 3px;
+}
+QLineEdit#cfgSearch:focus { border: 1px solid #f0b429; background: #12151d; }
+QLabel#docState { color: #7b8399; font-size: 9pt; }
+
+/* Inedia 难度卡片 */
+QFrame#inediaCard { background: #101219; border: 1px solid #242a36; border-radius: 4px; }
+QFrame#inediaCard:hover { border: 1px solid #333b4a; }
+QFrame#inediaCard[on="1"] { background: #1a1608; border: 1px solid #f0b429; }
+QLabel#inediaTitle { color: #e8ebf2; font-size: 12pt; font-weight: bold; }
+QLabel#inediaDesc { color: #7b8399; font-size: 9pt; }
+QLabel#inediaKey { color: #c9d0de; font-size: 9pt; }
+QLabel#inediaBadge { color: #f0b429; font-size: 9pt; font-weight: bold; }
+QPushButton#inediaApply {
+    border: 1px solid #4a3a10; background: #1c1708; color: #f0b429;
+    padding: 5px 0; border-radius: 3px;
+}
+QPushButton#inediaApply:hover { background: #2a220c; border: 1px solid #f0b429; color: #ffd24d; }
+QPushButton#inediaApply:disabled { border: 1px solid #1b1f28; background: #0b0d12; color: #4e5565; }
 QTableWidget#inediaTable { font-size: 9pt; }
 """
 
@@ -323,7 +555,8 @@ class HackerDialog(QDialog):
         v = QVBoxLayout(self)
         v.setContentsMargins(16, 14, 16, 12)
         v.setSpacing(10)
-        head = QLabel("▶ " + title)
+        head = QLabel('<span style="color:#f0b429;">&#9654;</span>&nbsp; ' + title)
+        head.setTextFormat(Qt.TextFormat.RichText)
         head.setObjectName("dlgTitle")
         v.addWidget(head)
         line = QFrame()
@@ -340,8 +573,8 @@ class HackerDialog(QDialog):
         self._buttons = []
         for i, label in enumerate(buttons):
             b = QPushButton(label)
-            if label in ("OK", "Yes", "确定", "是"):
-                b.setObjectName("primary")
+            if label in ("OK", "Yes", "确定", "是") or (i == 0 and default_index == 0):
+                b.setObjectName("primary")      # 默认动作 = 青色实心主按钮
             elif label in ("No", "Cancel", "否", "取消"):
                 b.setObjectName("danger")
             b.clicked.connect(lambda _, idx=i: self._choose(idx))
@@ -609,7 +842,7 @@ SERVER_CFG = SERVER_DIR / "serverDZ.cfg"
 
 
 # ---------- 版本与自动更新 ----------
-APP_VERSION = "1.30.2"
+APP_VERSION = "1.30.3"
 UPDATE_OWNER = "1049857372-droid"
 UPDATE_REPO = "dayz-launcher"
 UPDATE_PAGE = "https://github.com/%s/%s/releases/latest" % (UPDATE_OWNER, UPDATE_REPO)
@@ -882,7 +1115,8 @@ def install_update(new_exe, exe_path):
                      cwd=str(exe_path.parent))
     return bat
 
-SERVER_PROFILES = SERVER_DIR / "!Server-Profiles"
+DEFAULT_PROFILE = "A_Profiles"
+SERVER_PROFILES = SERVER_DIR / DEFAULT_PROFILE
 MISSION_DIR = SERVER_DIR / "mpmissions"
 
 
@@ -929,6 +1163,36 @@ def detect_missions():
     if not d.is_dir():
         return []
     return sorted(p.name for p in d.iterdir() if p.is_dir())
+
+
+def detect_existing_profiles():
+    """扫描服务端目录下已有的 -profiles 文件夹，返回名字列表（A_Profiles 优先）。
+
+    删除 data / 首次启动时用：磁盘上已有 A_Profiles 就直接读取，绝不另建
+    !Server-Profiles；一个都没有时由调用方回落到 DEFAULT_PROFILE 新建。
+    排除 PROFILE_SKIP（系统目录）和 @ 模组包。
+    """
+    base = SERVER_EXE.parent
+    if not base.is_dir():
+        return []
+    found = []
+    try:
+        for p in base.iterdir():
+            n = p.name
+            if not p.is_dir() or n.startswith((".", "@")) or n in PROFILE_SKIP:
+                continue
+            if n.lower().endswith("profiles"):
+                found.append(n)
+    except OSError:
+        return []
+    found.sort(key=lambda n: (n != DEFAULT_PROFILE, n.lower()))
+    return found
+
+
+def pick_default_profile():
+    """启动时决定默认 -profiles 目录名：已有 A_Profiles 优先，否则用 A_Profiles 待新建。"""
+    found = detect_existing_profiles()
+    return found[0] if found else DEFAULT_PROFILE
 
 
 # ---------- 玩家存档（地图 storage_*/players.db） ----------
@@ -1200,6 +1464,9 @@ def backup_player_db(db_path, dest_dir):
             out.close()
     finally:
         src.close()
+    # 玩家库备份同样只留前一版
+    prune_matching(dest_dir, r"^%s\.\d{8}_\d{6}(?:_\d+)?\.bak$"
+                   % re.escape(db_path.parent.name + "_" + db_path.stem), keep=1)
     return dest
 
 
@@ -1241,7 +1508,7 @@ CLEANUP_KINDS = {
         "dirs": (),
         "skip": frozenset({"addons", "dta", "keys", "mpmissions", "steam_settings",
                            "battleye", "docs", "server_manager", "nasdara", "sakhal"}),
-        "hint": ("范围：仅 DayZServer 目录（含 !Server-Profiles 等 profiles 子目录）。"
+        "hint": ("范围：仅 DayZServer 目录（含 A_Profiles 等 profiles 子目录）。"
                  "清理 *.log / *.rpt / *.adm / *.mdmp。不碰 addons/dta/keys/mpmissions/"
                  "serverDZ.cfg 等游戏与配置核心文件。"),
     },
@@ -1272,6 +1539,16 @@ CLEANUP_PROTECT = frozenset({
 INEDIA_SUBDIR = "Inedia"
 INEDIA_FILE = "InediaInfectedAIConfig.json"
 INEDIA_PRESET_DIR = DATA_DIR / "inedia_presets"
+# 玩家疼痛总闸：Players.PainSystemIsActive（int 0/1，非 Zombies 段的 dict+all 槽）
+# 独立于三档丧尸难度，作为"叠加层"同步写进当前配置/base/三档预设，避免被整份覆盖冲掉。
+INEDIA_PAIN_SECTION = "Players"
+INEDIA_PAIN_KEY = "PainSystemIsActive"
+
+# 扫描模组配置文件夹时排除的系统目录（它们不是 -profiles 目标）
+PROFILE_SKIP = frozenset({
+    "addons", "battleye", "dta", "keys", "mpmissions", "docs",
+    "steam_settings", "server_manager", "logs", "$logs", "old", "backup",
+})
 
 # (键名, 中文说明, 休闲值, 硬核值)；「中等」列取基准配置里的真实值，不做任何覆盖
 INEDIA_TUNING = (
@@ -1305,9 +1582,43 @@ INEDIA_TUNING = (
     ("AttackPlayersUnconsciousHealthDamageLimit", "倒地后继续伤害上限", 10, 35),
 )
 
+# 「中等」档的独立参数组（介于休闲 ev 与硬核 hv 之间）。
+# 早先中等=原样，导致当前配置恰为休闲时 easy/medium 内容重叠、切换无感，
+# 现在三档各自固定，切换任意一档都有明确难度变化。
+INEDIA_MEDIUM = {
+    "VisionRangeMultiplierDay": 1.20,
+    "VisionRangeMultiplierNight": 0.55,
+    "LongVisionMetersInSearchModeDay": 55,
+    "LongVisionMetersInSearchModeNight": 5,
+    "LongVisionPersistAfterIrritationSeconds": 270,
+    "SearchSphereRadiusMax": 21,
+    "SearchSphereRadiusBurst": 27,
+    "SpeedLimitInCalmMode": 2.8,
+    "SpeedLimitInSearchMode": 2.9,
+    "SpeedLimitInChaseMode": 3.1,
+    "SmellsSphereRadiusInCalmMode": 1.0,
+    "SmellsSphereRadiusInSearchMode": 2.0,
+    "DamageToPlayerHealthMultiplier": 0.75,
+    "DamageToPlayerShockMultiplier": 0.75,
+    "DamageToPlayerInBlockHealthMultiplier": 0.60,
+    "DamageToPlayerStaminaPercent": 11,
+    "MeleeAttacksDodgeChance": 15,
+    "MeleeAttacksDodgeCooldownSeconds": 13,
+    "JumpAttackChance": 4,
+    "UpJumpChancePercent": 65,
+    "UpJumpHeightMax": 1.6,
+    "BreakingDoorsOpenChancePercent": 20,
+    "BreakingDoorsDestroyAfterOpenChancePercent": 14,
+    "StunToPlayerChancePercent": 10,
+    "FastAttackToPlayerChancePercent": 28,
+    "ScreamChancePercent": 8,
+    "ScreamAttractsZombiesInRadius": 26,
+    "AttackPlayersUnconsciousHealthDamageLimit": 20,
+}
+
 INEDIA_LEVELS = (
     ("hard", "硬核", "视野长、追得死、破门狠，适合老手抱团"),
-    ("medium", "中等", "模组配置文件当前原样，不做任何改写"),
+    ("medium", "中等", "视野、速度、伤害居中，适合组队开荒"),
     ("easy", "休闲", "视野短、反应慢、伤害低，单人跑图不窒息"),
 )
 
@@ -1320,7 +1631,7 @@ INEDIA_CARD_KEYS = frozenset({
 
 def inedia_target_path(prof_name):
     """Inedia 配置的真实落点（跟随 -profiles 切换，不写死 A_Profiles）。"""
-    return SERVER_EXE.parent / (prof_name or "!Server-Profiles") / INEDIA_SUBDIR / INEDIA_FILE
+    return SERVER_EXE.parent / (prof_name or DEFAULT_PROFILE) / INEDIA_SUBDIR / INEDIA_FILE
 
 
 def inedia_read(path):
@@ -1343,19 +1654,44 @@ def inedia_serialize(cfg):
     return (json.dumps(cfg, indent=4, ensure_ascii=False) + "\n").encode("utf-8")
 
 
+def inedia_pain_state(cfg):
+    """读玩家疼痛总闸；返回 1/0，缺段或缺键时返回 None（不擅自补键）。"""
+    if not isinstance(cfg, dict):
+        return None
+    sec = cfg.get(INEDIA_PAIN_SECTION)
+    if not isinstance(sec, dict) or INEDIA_PAIN_KEY not in sec:
+        return None
+    v = sec[INEDIA_PAIN_KEY]
+    return 1 if v else 0
+
+
+def inedia_with_pain(cfg, enabled):
+    """在配置副本上设置玩家疼痛总闸，保持 int 0/1 与原始类型一致。"""
+    out = copy.deepcopy(cfg)
+    sec = out.setdefault(INEDIA_PAIN_SECTION, {})
+    if not isinstance(sec, dict):
+        sec = {}
+        out[INEDIA_PAIN_SECTION] = sec
+    sec[INEDIA_PAIN_KEY] = 1 if enabled else 0
+    return out
+
+
 def inedia_apply(cfg, level):
     """在配置副本上套用某一档；level ∈ hard / medium / easy。"""
     out = copy.deepcopy(cfg)
-    if level == "medium":
-        return out
-    idx = 2 if level == "easy" else 3
     z = out.get("Zombies")
     if not isinstance(z, dict):
         return out
     for row in INEDIA_TUNING:
         slot = z.get(row[0])
-        if isinstance(slot, dict) and "all" in slot:
-            slot["all"] = row[idx]
+        if not (isinstance(slot, dict) and "all" in slot):
+            continue
+        if level == "easy":
+            slot["all"] = row[2]
+        elif level == "hard":
+            slot["all"] = row[3]
+        else:  # medium
+            slot["all"] = INEDIA_MEDIUM.get(row[0], row[2])
     return out
 
 
@@ -1367,8 +1703,8 @@ def inedia_build_presets(base_cfg):
 def inedia_snapshot(level, base_cfg):
     """把某档写入预设目录，返回预设文件路径。
 
-    medium 档的 inedia_apply 是原样深拷贝，序列化后与基准文件逐字节相同，
-    所以「中等」预设天然等于模组配置原样。
+    三档都套用各自固定的 28 项参数（easy/medium/hard），base 只作为
+    结构骨架与其余键的来源，28 项之外的部分随 base 保留。
     """
     INEDIA_PRESET_DIR.mkdir(parents=True, exist_ok=True)
     dst = INEDIA_PRESET_DIR / ("%s.json" % level)
@@ -1394,12 +1730,79 @@ def inedia_probe(path):
 
 def tuning_signature():
     """28 项参数表的指纹；参数改动后用它判断预设是否需要重建。"""
-    s = "|".join("%s:%s:%s" % (r[0], r[2], r[3]) for r in INEDIA_TUNING)
+    s = "|".join("%s:%s:%s:%s" % (r[0], r[2], INEDIA_MEDIUM.get(r[0], r[2]), r[3])
+                 for r in INEDIA_TUNING)
     return hashlib.md5(s.encode("utf-8")).hexdigest()
 
 
+BAK_TS_RE = re.compile(r"^\d{8}_\d{6}(?:_\d+)?$")
+
+
+def _prune_entries(cand, keep, include_dirs=False):
+    """按修改时间倒序，保留最新 keep 个，其余删除。返回被删列表（失败静默跳过）。"""
+    if keep < 0:
+        return []
+    cand = [p for p in cand if include_dirs or not p.is_dir()]
+    cand.sort(key=lambda p: (p.stat().st_mtime if p.exists() else 0, p.name), reverse=True)
+    removed = []
+    for p in cand[keep:]:
+        try:
+            if p.is_dir():
+                shutil.rmtree(str(p))
+            else:
+                p.unlink()
+            removed.append(p)
+        except OSError:
+            pass
+    return removed
+
+
+def prune_backups(target, keep=1, include_dirs=False):
+    """同名备份只留最新 keep 份（默认 1 份 = 上一版），更早的自动清理。
+
+    命名约定：<原名>.bak、<原名>.bak_<YYYYmmdd_HHMMSS>[_n]。
+    目录备份（如 storage_1.bak_20261211_0130）只有显式传 include_dirs=True 才会被删，
+    且后缀必须是严格时间戳 —— 用户自己起名的目录一律不动。
+    """
+    target = Path(target)
+    parent = target.parent
+    head = target.name + ".bak"
+    if not parent.is_dir():
+        return []
+    cand = []
+    try:
+        for e in parent.iterdir():
+            n = e.name
+            if n == head:
+                cand.append(e)
+            elif n.startswith(head + "_"):
+                if e.is_dir() and not BAK_TS_RE.match(n[len(head) + 1:]):
+                    continue
+                cand.append(e)
+    except OSError:
+        return []
+    return _prune_entries(cand, keep, include_dirs)
+
+
+def prune_matching(folder, regex, keep=1, include_dirs=False):
+    """按正则挑同一目录下的历史备份文件，只留最新 keep 份。"""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return []
+    pat = re.compile(regex)
+    try:
+        cand = [e for e in folder.iterdir() if pat.match(e.name)]
+    except OSError:
+        return []
+    return _prune_entries(cand, keep, include_dirs)
+
+
 def safe_backup(path):
-    """留一份带时间戳的备份；同一秒内重名自动加序号，绝不覆盖已有备份。"""
+    """留一份带时间戳的备份；同一秒内重名自动加序号，绝不覆盖已有备份。
+
+    ★ 备份只保留前一版：写完新的就把更早的 .bak_* 全部清掉（用户要求），
+      避免同一份配置在目录里堆出几十个历史副本。
+    """
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     bak = Path(str(path) + ".bak_" + stamp)
     n = 1
@@ -1407,6 +1810,7 @@ def safe_backup(path):
         bak = Path(str(path) + ".bak_%s_%d" % (stamp, n))
         n += 1
     shutil.copy2(str(path), str(bak))
+    prune_backups(path, keep=1)
     return bak
 
 
@@ -1950,6 +2354,7 @@ def save_cfg_doc(doc, path, enc, backup=True):
     p = Path(path)
     if backup and p.exists():
         shutil.copy2(p, p.with_name(p.name + ".bak"))
+        prune_backups(p, keep=1)
     p.write_bytes(payload)
 
 
@@ -2076,6 +2481,7 @@ def _vpp_backup(path):
         shutil.copy2(path, bak)
     except OSError:
         return ""
+    prune_backups(path, keep=1)
     return str(bak)
 
 
@@ -2173,6 +2579,390 @@ def vpp_save_all(root, password, ids_text):
 
 
 
+class NotchButton(QPushButton):
+    """右上角斜切：QSS 没有 clip-path，用窗口底色补一个三角，再描一条边线。
+
+    斜边颜色跟随交互状态（常态很沉、悬停琥珀、按下深字底），
+    避免出现一条「永远亮着」的装饰线——那种线会让整屏所有按钮同时抢注意力。
+    """
+
+    notch = 12
+
+    def paintEvent(self, ev):
+        super().paintEvent(ev)
+        w, h = self.width(), self.height()
+        if w < self.notch * 2 or h < self.notch * 2:
+            return
+        p = QPainter(self)
+        try:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(0x0a, 0x0b, 0x0e))     # 与窗口底同色 → 视觉上缺角
+            path = QPainterPath()
+            path.moveTo(w - self.notch, 0)
+            path.lineTo(w, self.notch)
+            path.lineTo(w, 0)
+            path.closeSubpath()
+            p.drawPath(path)
+            if self.isDown():
+                edge = QColor(0x14, 0x10, 0x0a)
+            elif self.underMouse():
+                edge = QColor(0xff, 0xd2, 0x4d)
+            else:
+                edge = QColor(0x4a, 0x3a, 0x10)
+            p.setPen(QPen(edge, 1))
+            p.drawLine(w - self.notch, 0, w - 1, self.notch - 1)
+        finally:
+            p.end()
+
+
+class EmptyHintList(QListWidget):
+    """空列表时在视口里给一段提示，避免面板留一大块死黑。
+
+    直接重写 paintEvent 而不是塞占位 item：占位 item 会被 list_items() 当成数据读走。
+    """
+
+    def __init__(self, hint="", parent=None):
+        super().__init__(parent)
+        self._empty_hint = hint
+
+    def setEmptyHint(self, text):
+        self._empty_hint = text
+        self.viewport().update()
+
+    def paintEvent(self, ev):
+        super().paintEvent(ev)
+        if self.count() or not self._empty_hint:
+            return
+        p = QPainter(self.viewport())
+        try:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            f = QFont(self.font())
+            f.setPointSizeF(9.0)
+            p.setFont(f)
+            p.setPen(QColor(0x7b, 0x83, 0x99))
+            r = self.viewport().rect().adjusted(12, 12, -12, -12)
+            flags = int(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft
+                        | Qt.TextFlag.TextWordWrap)
+            p.drawText(r, flags, self._empty_hint)
+        finally:
+            p.end()
+
+
+class ElideLabel(QLabel):
+    """宽度不够时按控件实际宽度省略文字。
+
+    QLabel 原生的做法是硬裁切（"networkRangeDistan..." 直接被切掉尾巴，看不出被截断），
+    这里改成「放得下就原样、放不下就 […] 省略」，并把完整文本挂到 tooltip 上。
+    sizeHint 用**完整文本**的宽度，好让 QGridLayout 把列撑到内容真正需要的宽度。
+    """
+
+    def __init__(self, text="", mode=None, parent=None):
+        super().__init__(parent)
+        self._full = text
+        self._mode = mode if mode is not None else Qt.TextElideMode.ElideRight
+        self._sync()
+
+    def fullText(self):
+        return self._full
+
+    def setText(self, text):                 # noqa: N802  (Qt 命名)
+        self._full = text
+        self._sync()
+
+    def setElideMode(self, mode):
+        self._mode = mode
+        self._sync()
+
+    def sizeHint(self):                      # noqa: N802
+        s = super().sizeHint()
+        need = self.fontMetrics().horizontalAdvance(self._full) + 2
+        return QSize(max(s.width(), need), s.height())
+
+    def minimumSizeHint(self):               # noqa: N802
+        # 允许被压到很窄（压窄了会走省略号 + tooltip），否则窄窗口会让整行横向溢出
+        return QSize(28, super().minimumSizeHint().height())
+
+    def resizeEvent(self, ev):               # noqa: N802
+        super().resizeEvent(ev)
+        self._sync()
+
+    def _sync(self):
+        fm = self.fontMetrics()
+        avail = max(0, self.width() - 2)
+        if avail <= 0 or fm.horizontalAdvance(self._full) <= avail:
+            super().setText(self._full)
+        else:
+            super().setText(fm.elidedText(self._full, self._mode, avail))
+
+
+class RingSpinner(QWidget):
+    """Uiverse galaxy「border-spin」loader 的 QPainter 移植。
+
+    原组件（loaders/AbanoubMagdy1_hungry-elephant-87.html）靠
+    `border: 7px solid <c>; border-top/bottom-color: transparent` + `@keyframes rotate`
+    画出绕轴旋转的圆弧。QSS 没有 @keyframes，也没有可以用伪元素叠加的圆环，
+    所以这里换成 QPainter 画 270° 圆弧 + QTimer 推进相位：视觉等价、可 60 fps、
+    零图片资源、Dpi 无关。
+
+    静止态画实心圆点，用来顶替原来纯文字的 "●" 状态灯。
+    """
+
+    SPAN = 270.0                     # 圆弧张角（度）；CSS 版是左右两段各 90° ≈ 180°
+
+    def __init__(self, parent=None, size=14, thickness=2.0,
+                 color="#f0b429", track="#2a3140", period=1.1):
+        super().__init__(parent)
+        self._px = int(size)
+        self._thk = float(thickness)
+        self._color = QColor(color)
+        self._track = QColor(track)
+        self._period = max(0.15, float(period))
+        self._t0 = time.monotonic()
+        self._spin = False
+        self._timer = QTimer(self)
+        self._timer.setInterval(16)          # ~60 fps
+        self._timer.timeout.connect(self._tick)
+        self.setFixedSize(self._px, self._px)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    # ---- 对外 ----
+    def setColor(self, color):
+        c = QColor(color)
+        if c.isValid() and c != self._color:
+            self._color = c
+            self.update()
+
+    def setSpinning(self, on):
+        on = bool(on)
+        if on == self._spin:
+            return
+        self._spin = on
+        if on:
+            self._t0 = time.monotonic()      # 每次启动都从 0° 起转，避免跳角
+            self._timer.start()
+        else:
+            self._timer.stop()
+        self.update()
+
+    def isSpinning(self):
+        return self._spin
+
+    def set_state(self, color, spinning):
+        """一次设完颜色 + 旋转态（状态灯每帧都会调，避免两次 repaint）。"""
+        self.setColor(color)
+        self.setSpinning(spinning)
+
+    # ---- 内部 ----
+    def _tick(self):
+        self.update()
+
+    def _angle(self):
+        if not self._spin:
+            return 0.0
+        ph = (time.monotonic() - self._t0) % self._period
+        return 360.0 * ph / self._period
+
+    def paintEvent(self, ev):                    # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w = self.width()
+        h = self.height()
+        pad = self._thk / 2.0 + 0.5
+        box = QRectF(pad, pad, max(0.0, w - 2 * pad), max(0.0, h - 2 * pad))
+        if self._spin:
+            if self._track.alpha():
+                p.setPen(QPen(self._track, self._thk))
+                p.drawEllipse(box)
+            pen = QPen(self._color, self._thk)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(pen)
+            # Qt: 0° 在 3 点钟、逆时针为正、单位 1/16°；CSS 顺时针旋转。
+            start = (90.0 - self._angle()) * 16.0
+            p.drawArc(box, int(start), int(-self.SPAN * 16.0))
+        else:
+            # 静止：实心点，直径按边框的 2.4 倍，视觉上比圆弧更「实」
+            d = max(4.0, self._thk * 2.4)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(self._color))
+            p.drawEllipse(QRectF((w - d) / 2.0, (h - d) / 2.0, d, d))
+        p.end()
+
+
+class SpinnerButton(QPushButton):
+    """忙碌态在文字左侧显示转圈的按钮。
+
+    不覆盖 paintEvent：QSS 已经把按钮背景/边框全接管，自己画容易盖掉文字。
+    改成挂一个 RingSpinner 子控件 + raise_()，布局完全不动（按钮本来就是定宽 132）。
+    """
+
+    def __init__(self, text="", parent=None, spin_size=12, spin_x=9, busy_text=None):
+        super().__init__(text, parent)
+        self._idle_text = text
+        self._busy_text = text if busy_text is None else busy_text
+        self._spin_x = int(spin_x)
+        self._spin = RingSpinner(self, size=spin_size, thickness=1.8,
+                                 color="#ffd24d", track="#2a3140", period=1.0)
+        self._spin.raise_()
+        self._spin.hide()
+
+    def setBusy(self, on, color="#ffd24d", switch_text=False):
+        on = bool(on)
+        if switch_text:                          # 小图标按钮用：忙碌时把 ⟳ 换成空串让位给转圈
+            self.setText(self._busy_text if on else self._idle_text)
+        if on:
+            self._spin.setColor(color)
+            self._spin.show()
+            self._spin.raise_()
+            self._spin.setSpinning(True)
+        else:
+            self._spin.setSpinning(False)
+            self._spin.hide()
+
+    def isBusy(self):
+        return self._spin.isVisible()
+
+    def resizeEvent(self, ev):                   # noqa: N802
+        super().resizeEvent(ev)
+        self._place()
+
+    def _place(self):
+        s = self._spin.width()
+        x = self._spin_x
+        if x < 0:                                # 负数表示居中
+            x = (self.width() - s) // 2
+        self._spin.move(x, max(0, (self.height() - s) // 2))
+
+
+class FuncItem(QTreeWidgetItem):
+    """树项 + QListWidgetItem 兼容签名：text()/setToolTip(msg)/data(role)/setData(role,v)
+    等旧式无列号调用自动补第 0 列，让既有脚本与代码无需改写。"""
+
+    def text(self, column=0):
+        return super().text(column)
+
+    def setToolTip(self, *args):
+        super().setToolTip(0, args[0]) if len(args) == 1 else super().setToolTip(*args)
+
+    def toolTip(self, column=0):
+        return super().toolTip(column)
+
+    def setForeground(self, *args):
+        super().setForeground(0, args[0]) if len(args) == 1 else super().setForeground(*args)
+
+    def setBackground(self, *args):
+        super().setBackground(0, args[0]) if len(args) == 1 else super().setBackground(*args)
+
+    def setData(self, *args):
+        super().setData(0, args[0], args[1]) if len(args) == 2 else super().setData(*args)
+
+    def data(self, *args):
+        return super().data(0, args[0]) if len(args) == 1 else super().data(*args)
+
+    def setSizeHint(self, *args):
+        super().setSizeHint(0, args[0]) if len(args) == 1 else super().setSizeHint(*args)
+
+
+class FuncTree(QTreeWidget):
+    """左侧功能导航：分类可折叠，功能项用 UserRole 存 func_stack 页号。
+
+    对外保留 QListWidget 的四个接口（count / item / setCurrentRow / currentRow），
+    且都以「功能页号 0..6」为准，因此既有页面切页逻辑和回归脚本无需改动。
+    """
+    rowChanged = Signal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("funcList")
+        self.setHeaderHidden(True)
+        self.setRootIsDecorated(False)          # 用文字三角代替系统箭头，深色下更清晰
+        self.setAnimated(False)                 # 7 项小树无需动画，避免折叠残影
+        self.setIndentation(14)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._leafs = {}                        # page -> QTreeWidgetItem
+        self._groups = {}                       # name -> QTreeWidgetItem
+        self.currentItemChanged.connect(self._emit_page)
+        self.itemClicked.connect(self._on_item_clicked)
+        self.itemExpanded.connect(self._sync_group_label)
+        self.itemCollapsed.connect(self._sync_group_label)
+
+    # ---------- 构建 ----------
+    def addGroup(self, name):
+        it = FuncItem(["▾  " + name])
+        it.setData(0, Qt.UserRole, -1)
+        it.setFlags(Qt.ItemFlag.ItemIsEnabled)   # 只做折叠开关，不参与选中/置灰
+        f = it.font(0)
+        f.setBold(True)
+        it.setFont(0, f)
+        it.setForeground(0, QBrush(QColor("#f0b429")))   # 分类标题：琥珀黄，与子项拉开层级
+        self.addTopLevelItem(it)
+        self._groups[name] = it
+        return it
+
+    def addPage(self, name, page, parent=None):
+        it = FuncItem([name])
+        it.setData(0, Qt.UserRole, int(page))
+        it.setSizeHint(0, QSize(0, 30))
+        it.setForeground(0, QBrush(QColor("#c9d0de")))   # 子项白灰（QSS 已不设 color，须显式给）
+        if parent is None:                      # 顶级独立功能（模组管理）与分类标题同级加粗
+            f = it.font(0)
+            f.setBold(True)
+            it.setFont(0, f)
+        if parent is None:
+            self.addTopLevelItem(it)
+        else:
+            parent.addChild(it)
+        self._leafs[int(page)] = it
+        return it
+
+    def expandAllGroups(self):
+        for it in self._groups.values():
+            it.setExpanded(True)
+
+    # ---------- 折叠交互 ----------
+    def _on_item_clicked(self, item, column):
+        if item in self._groups.values():
+            item.setExpanded(not item.isExpanded())
+
+    def _sync_group_label(self, item):
+        for name, it in self._groups.items():
+            if it is item:
+                it.setText(0, ("▾  " if it.isExpanded() else "▸  ") + name)
+                break
+
+    def _emit_page(self, cur, prev):
+        if cur is None:
+            return
+        page = cur.data(0, Qt.UserRole)
+        if isinstance(page, int) and page >= 0:
+            self.rowChanged.emit(page)
+
+    # ---------- QListWidget 兼容接口（按功能页号） ----------
+    def count(self):
+        return len(self._leafs)
+
+    def item(self, row):
+        return self._leafs.get(int(row))
+
+    def setCurrentRow(self, row):
+        it = self._leafs.get(int(row))
+        if it is None:
+            return
+        p = it.parent()
+        if p is not None:
+            p.setExpanded(True)
+        self.setCurrentItem(it)
+
+    def currentRow(self):
+        it = self.currentItem()
+        if it is None:
+            return -1
+        page = it.data(0, Qt.UserRole)
+        return page if isinstance(page, int) and page >= 0 else -1
+
+
 class Panel(QFrame):
     """旧版同款面板：30px 标题头 + body，边框统一，保证多栏框框对齐。"""
 
@@ -2190,6 +2980,10 @@ class Panel(QFrame):
         hl = QHBoxLayout(head)
         hl.setContentsMargins(10, 0, 8, 0)
         hl.setSpacing(8)
+        bar = QFrame()                    # 标题前的琥珀竖条：做成真控件，
+        bar.setFixedSize(3, 11)           # 因为画在 Panel.paintEvent 里会被
+        bar.setStyleSheet("background:#f0b429;border:none;")   # 子控件 panelHead 盖掉
+        hl.addWidget(bar)
         t = QLabel(title)
         t.setObjectName("panelTitle")
         h = QLabel(hint)
@@ -2209,10 +3003,37 @@ class Panel(QFrame):
         outer.addWidget(body_frame, 1)
 
 
+
+def _apply_dark_titlebar(win):
+    """把 Windows 原生标题栏切成深色。
+
+    浅色标题栏压在暗色界面上非常跳（截图里一眼就看到那条白条），
+    Win10 1809+ 用属性 20，更老的版本只有 19。失败就静默跳过——
+    纯观感优化，不影响任何功能。
+    """
+    try:
+        dwm = ctypes.windll.dwmapi
+        dwm.DwmSetWindowAttribute.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
+        dwm.DwmSetWindowAttribute.restype = ctypes.c_long
+        hwnd = ctypes.c_void_p(int(win.winId()))
+        on = ctypes.c_int(1)
+        for attr in (20, 19):
+            if dwm.DwmSetWindowAttribute(
+                    hwnd, attr, ctypes.byref(on), ctypes.sizeof(on)) == 0:
+                return True
+    except Exception:
+        pass
+    return False
+
+
 class Launcher(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(APP_TITLE)
+        _icon = app_icon_path()
+        if _icon is not None:
+            self.setWindowIcon(QIcon(str(_icon)))
         self.setGeometry(100, 60, 1140, 730)
         self.setMinimumSize(1000, 680)
         self.server_proc = None
@@ -2262,8 +3083,13 @@ class Launcher(QMainWindow):
         self.log("TIP :: 换地图会同步修改 serverDZ.cfg 的 template 字段（CFG 设置页可见）。")
         # 窗口画完再体检：缺客户端/服务端目录先提醒，再决定要不要询问导入
         QTimer.singleShot(400, self._startup_env_check)
-        # 启动 4 秒后静默查一次新版（不弹窗，失败也不打扰）
-        QTimer.singleShot(4000, lambda: self.check_update(interactive=False))
+        # 检查更新默认「纯手动」：启动不联网、不查版本，只有点标题栏「↓ 检查更新」才请求。
+        # 想恢复开机静默检查：右键更新按钮勾选「启动时自动检查更新」，或改 cfg 的 update_auto_check=true。
+        if self.cfg.get("update_auto_check"):
+            QTimer.singleShot(4000, lambda: self.check_update(interactive=False))
+            self.log("UPDATE :: 自动检查已开启（启动 4 秒后静默查一次，发现新版只变色不下载）")
+        else:
+            self.log("UPDATE :: 手动模式 —— 启动不联网；要查新版请点标题栏「↓ 检查更新」")
 
     # ---------- 配置 ----------
     def default_config(self):
@@ -2274,11 +3100,13 @@ class Launcher(QMainWindow):
             "port": "2302",
             "player": "Player",
             "mission": mission,
-            "profiles": "",  # 留空 = 使用默认 !Server-Profiles；新建才绑定专属目录
+            "profiles": pick_default_profile(),  # 删 data/首次启动：扫描磁盘已有 profiles，A_Profiles 优先；没有则用 A_Profiles 待新建
             "profile_map": {},
             "mods": [],
             "server_mods": [],
             "client_mode": False,     # 客户端模式：本机只当客户端，连局域网服务器
+            "update_auto_check": False,   # 启动时是否自动检查更新（默认手动：只有点按钮才联网）
+            "inedia_profile": "",     # 丧尸难度的目标模组配置文件夹；空 = 跟随 CFG 的 -profiles
         }
 
     def load_config(self):
@@ -2345,12 +3173,17 @@ class Launcher(QMainWindow):
         if idx >= 0:
             self.mission_combo.setCurrentIndex(idx)
         self.mission_editing = False
-        # profiles：优先用当前地图绑定的专属目录；没有绑定就用上次保存的目录（仍空则运行时回落默认）
+        # profiles：优先用当前地图绑定的专属目录；没有绑定就用上次保存的目录；
+        # 两者都空（删 data / 首次启动）则扫描磁盘已有 profiles，A_Profiles 优先，绝不另建 !Server-Profiles
         cur_mission = self.mission_combo.currentText()
         pmap = self.cfg.get("profile_map", {})
         prof = pmap.get(cur_mission, "") if isinstance(pmap, dict) else ""
         if not prof:
             prof = self.cfg.get("profiles", "") or ""
+        if not prof:
+            prof = pick_default_profile()
+            if prof:
+                self.cfg["profiles"] = prof
         self.profiles_edit.setText(prof)
         # 客户端模式：恢复上次选择（不触发 toggled，避免初始化时刷日志）
         mode = bool(self.cfg.get("client_mode", False))
@@ -2360,6 +3193,7 @@ class Launcher(QMainWindow):
         self.chk_client_mode.blockSignals(False)
         self.chk_client_mode.setText("[√]  客户端模式" if mode else "[ ]  客户端模式")
         self._sync_server_buttons()
+        self._sync_func_rail()
 
     @staticmethod
     def list_items(widget):
@@ -2463,10 +3297,6 @@ class Launcher(QMainWindow):
 
     def _mod_list_menu(self, widget, pos):
         menu = QMenu(widget)
-        menu.setStyleSheet(
-            "QMenu{background:#0d160d;color:#7fe87f;border:1px solid #1d4d1d;padding:4px;}"
-            "QMenu::item{padding:5px 18px;}"
-            "QMenu::item:selected{background:#1d4d1d;color:#39ff14;}")
         a_imp = menu.addAction("导入 DayZ 目录下所有已安装 @ 模组")
         a_keys = menu.addAction("安装签名密钥（补 DayZServer\\keys）")
         a_noverify = menu.addAction("关闭签名校验（verifySignatures = 0）")
@@ -2539,6 +3369,7 @@ class Launcher(QMainWindow):
             new = raw[:m.start(2)] + str(value).encode() + raw[m.end(2):]
             assert len(new) == len(raw) - len(m.group(2)) + len(str(value))  # 只动那几个数字
             SERVER_CFG.write_bytes(new)
+            prune_backups(SERVER_CFG, keep=1)      # 备份只留前一版
         except Exception as e:
             self._warn_dark("无法修改", "写入 serverDZ.cfg 失败：%s" % e)
             return False
@@ -2645,15 +3476,19 @@ class Launcher(QMainWindow):
         self.status_timer.timeout.connect(self.update_status)
         self.status_timer.start(1000)
         self.func_list.setCurrentRow(0)
+        _apply_dark_titlebar(self)      # 原生标题栏跟着变深，不然一条白边很跳
 
     def _build_topbar(self):
         bar = QWidget()
         bar.setObjectName("hackerbar")
         bar.setFixedHeight(46)
         h = QHBoxLayout(bar)
-        h.setContentsMargins(12, 0, 10, 0)
+        h.setContentsMargins(14, 0, 10, 0)
         h.setSpacing(10)
-        title = QLabel("▶ DAYZ // CONTROL TERMINAL")
+        title = QLabel('<span style="color:#f0b429;">&#9654;&nbsp; DAYZ</span>'
+                       '&nbsp;&nbsp;<span style="color:#6b7488;">//</span>&nbsp;&nbsp;'
+                       '<span style="color:#e8ebf2;">BM整合包启动器</span>')
+        title.setTextFormat(Qt.TextFormat.RichText)
         title.setObjectName("header")
         h.addWidget(title)
         h.addStretch(1)
@@ -2688,25 +3523,30 @@ class Launcher(QMainWindow):
             "签名密钥缺失会自动装进 DayZServer\\keys（缺它进服必被踢）")
         self.btn_refresh_env.clicked.connect(lambda: self.refresh_all(interactive=True))
         h.addWidget(self.btn_refresh_env)
-        # 检查更新：静默检查发现新版会自己变成青色「vX.Y.Z 可用」
-        self.btn_update = QPushButton("↓  检查更新")
+        # 检查更新：默认手动，点一下才联网；右键可开「启动时自动检查」
+        self.btn_update = SpinnerButton("↓  检查更新")
         self.btn_update.setObjectName("topBtn")
         self.btn_update.setFixedHeight(26)
         self.btn_update.setFixedWidth(132)      # 固定宽度：文案变化时标题栏不跳动
         self.btn_update.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_update.setToolTip(
-            "从 GitHub 检查启动器是否有新版本（%s）。\n"
+            "手动检查启动器是否有新版本（%s）。\n"
+            "启动时不联网、不自动检查；点一下才请求。\n"
             "发现新版会变色提示，点一下即可下载并自动替换重启。\n"
-            "依次尝试 jsDelivr / raw / 两个加速镜像，都连不上就静默跳过。" % UPDATE_PAGE)
+            "右键这个按钮 → 可切换「启动时自动检查更新」（默认关闭）。" % UPDATE_PAGE)
         self.btn_update.clicked.connect(self.on_update_clicked)
+        self.btn_update.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.btn_update.customContextMenuRequested.connect(self._update_btn_menu)
         h.addWidget(self.btn_update)
-        tag = QLabel("v%s  |  STANDALONE" % APP_VERSION)
-        tag.setObjectName("tag")
-        h.addWidget(tag)
+        # 版本号：只显示 "vX.Y.Z"，后面不再挂 STANDALONE 之类的英文后缀
+        self.tag = QLabel("v%s" % APP_VERSION)
+        self.tag.setObjectName("tag")
+        self.tag.setToolTip("启动器版本 %s" % APP_VERSION)
+        h.addWidget(self.tag)
         return bar
 
     # ---------- 检查更新 ----------
-    def _set_update_btn(self, text, is_new=False, enabled=True):
+    def _set_update_btn(self, text, is_new=False, enabled=True, busy=False):
         self.btn_update.setText(text)
         want = "1" if is_new else "0"
         if self.btn_update.property("new") != want:
@@ -2714,6 +3554,40 @@ class Launcher(QMainWindow):
             self.btn_update.style().unpolish(self.btn_update)
             self.btn_update.style().polish(self.btn_update)
         self.btn_update.setEnabled(enabled)
+        # 忙碌态在文字左侧叠一个转圈（子控件方式，不占布局、不改按钮宽度）
+        self.btn_update.setBusy(busy, color="#3fbf8f" if is_new else "#ffd24d")
+
+    def _update_btn_menu(self, pos):
+        """更新按钮右键菜单：切换「启动时自动检查」/ 立即检查 / 打开发布页。"""
+        menu = QMenu(self.btn_update)
+        auto = bool(self.cfg.get("update_auto_check"))
+        a_auto = menu.addAction("启动时自动检查更新（当前：%s）" % ("开启" if auto else "关闭"))
+        a_auto.setCheckable(True)
+        a_auto.setChecked(auto)
+        menu.addSeparator()
+        a_now = menu.addAction("立即检查一次")
+        a_page = menu.addAction("打开 GitHub 发布页")
+        act = menu.exec(self.btn_update.mapToGlobal(pos))
+        if act is None:
+            return
+        if act is a_now:
+            self.check_update(interactive=True)
+        elif act is a_page:
+            try:
+                os.startfile(UPDATE_PAGE)
+            except Exception as e:
+                self.log("UPDATE :: 打开发布页失败（%s）" % e)
+        elif act is a_auto:
+            self.set_auto_check(a_auto.isChecked())
+
+    def set_auto_check(self, on):
+        """设置「启动时自动检查更新」并落盘（右键菜单 / 测试共用）。"""
+        self.cfg["update_auto_check"] = bool(on)
+        self.save_config(quiet=True)
+        state = self.cfg["update_auto_check"]
+        self.log("UPDATE :: 启动时自动检查 = %s" % ("开启（下次启动生效）" if state else "关闭（纯手动）"))
+        self.log("TIP :: 关闭后启动器不再联网查版本，只有点「↓ 检查更新」才请求。")
+        return state
 
     def on_update_clicked(self):
         if self._upd_downloading:
@@ -2725,11 +3599,11 @@ class Launcher(QMainWindow):
             self.check_update(interactive=True)
 
     def check_update(self, interactive=True):
-        """后台查版本清单。interactive=False 时完全静默（启动自动查用）。"""
+        """后台查版本清单。interactive=False 时完全静默（仅在开启自动检查时使用）。"""
         if self._upd_checking or self._upd_downloading:
             return
         self._upd_checking = True
-        self._set_update_btn("…  查询中", bool(self._update_manifest), False)
+        self._set_update_btn("查询中…", bool(self._update_manifest), False, busy=True)
         w = UpdateCheckWorker()
         self._upd_worker = w
         w.done.connect(lambda ok, payload, it=interactive: self._on_check_done(ok, payload, it))
@@ -2802,7 +3676,7 @@ class Launcher(QMainWindow):
                          "请到下面页面下载打包版：\n%s" % UPDATE_PAGE, ["OK"]).exec()
             return
         self._upd_downloading = True
-        self._set_update_btn("↓  0%", True, False)
+        self._set_update_btn("↓  0%", True, False, busy=True)
         dest = (Path(tempfile.gettempdir()) / "dayz_launcher_update"
                 / ("launcher_%s.exe" % str(m.get("version") or "new").replace(".", "_")))
         w = UpdateDownloadWorker(url, dest, m.get("sha256") or "")
@@ -2814,11 +3688,11 @@ class Launcher(QMainWindow):
 
     def _on_dl_progress(self, got, total):
         if total:
-            self._set_update_btn("↓  %d%%" % int(got * 100 / total), True, False)
+            self._set_update_btn("↓  %d%%" % int(got * 100 / total), True, False, busy=True)
             self.btn_update.setToolTip("正在下载新版本…\n%s / %s"
                                        % (human_size(got), human_size(total)))
         else:
-            self._set_update_btn("↓  %s" % human_size(got), True, False)
+            self._set_update_btn("↓  %s" % human_size(got), True, False, busy=True)
 
     def _on_dl_done(self, ok, payload):
         self._upd_downloading = False
@@ -2870,11 +3744,12 @@ class Launcher(QMainWindow):
         )
         self.rail_buttons = []
         for text, variant, slot in specs:
-            b = QPushButton(text)
+            b = NotchButton(text)
             b.setObjectName("railBtn")
             b.setFixedHeight(48)
             if variant:
                 b.setProperty("variant", variant)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.clicked.connect(slot)
             lay.addWidget(b)
             self.rail_buttons.append(b)
@@ -2884,9 +3759,9 @@ class Launcher(QMainWindow):
         self.btn_stop_server = self.rail_buttons[2]
 
         st = Panel("服务器状态", "")
-        st.body.setSpacing(4)
+        st.body.setSpacing(6)
         # 标题栏右侧「刷新」：扫描局域网里的 DayZ 服务器，选中即可直接启动客户端
-        self.btn_lan_scan = QPushButton("⟳")
+        self.btn_lan_scan = SpinnerButton("⟳", spin_size=10, spin_x=-1, busy_text="")
         self.btn_lan_scan.setObjectName("panelMini")
         self.btn_lan_scan.setFixedSize(22, 20)
         self.btn_lan_scan.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -2898,8 +3773,8 @@ class Launcher(QMainWindow):
         st.head.addWidget(self.btn_lan_scan)
         head = QHBoxLayout()
         head.setSpacing(8)
-        self.dot = QLabel("●")
-        self.dot.setStyleSheet("color:#4c8064;font-size:12pt;")
+        self.dot = RingSpinner(size=14, thickness=2.0, color="#7b8399", track="#242a36")
+        self.dot.setSpinning(False)
         self.state_text = QLabel("已停止")
         self.state_text.setObjectName("statValue")
         head.addWidget(self.dot)
@@ -2970,7 +3845,7 @@ class Launcher(QMainWindow):
             h.addWidget(v)
             parent_layout.addWidget(row)
             return v
-        # 只读值占满剩余宽度（原先与 addStretch 平分，导致 !Server-Profiles 被折成两行）
+        # 只读值占满剩余宽度（原先与 addStretch 平分，导致 A_Profiles 被折成两行）
         v = QLabel("--")
         v.setObjectName("statValue")
         v.setWordWrap(True)
@@ -2986,17 +3861,25 @@ class Launcher(QMainWindow):
         lay.setSpacing(6)
         # 客户端模式开关已搬到顶部标题栏，这里只留功能列表
         p = Panel("服务器功能", "")
-        self.func_list = QListWidget()
-        self.func_list.setObjectName("funcList")
-        for name in ("模组管理", "VPP管理", "CFG设置", "玩家信息", "存档管理",
-                     "日志管理", "丧尸难度"):
-            it = QListWidgetItem(name)
-            it.setSizeHint(QSize(0, 30))
-            self.func_list.addItem(it)
+        self.func_list = FuncTree()
+        # 模组管理 = 独立功能；其余按「服务器设置 / 地图文件配置 / 模组配置」三个分类折叠
+        self.func_list.addPage("模组管理", 0)
+        g_server = self.func_list.addGroup("服务器设置")
+        self.func_list.addPage("CFG设置", 2, g_server)
+        self.func_list.addPage("玩家信息", 3, g_server)
+        self.func_list.addPage("日志管理", 5, g_server)
+        g_map = self.func_list.addGroup("地图文件配置")
+        self.func_list.addPage("存档管理", 4, g_map)
+        g_mod = self.func_list.addGroup("模组配置")
+        self.func_list.addPage("VPP管理", 1, g_mod)
+        self.func_list.addPage("丧尸难度", 6, g_mod)
+        self.func_list.expandAllGroups()
         self.func_list.setCurrentRow(0)
-        self.func_list.currentRowChanged.connect(self._on_func_changed)
+        self.func_list.rowChanged.connect(self._on_func_changed)
         p.body.addWidget(self.func_list, 1)
         lay.addWidget(p, 1)
+        # 恢复上次的客户端模式时也已经按模式置灰过一遍；这里再按当前状态兜底
+        QTimer.singleShot(0, self._sync_func_rail)
         return rail
 
     # ---------- 客户端模式（局域网联机） ----------
@@ -3007,6 +3890,7 @@ class Launcher(QMainWindow):
         self.cfg["client_mode"] = self.client_mode
         self.save_config(quiet=True)
         self._sync_server_buttons()
+        self._sync_func_rail()
         if checked:
             self.log("MODE :: 已切到「客户端模式」——本机不启动服务端，只连局域网服务器。")
             ip = self.ip_edit.text().strip()
@@ -3024,6 +3908,55 @@ class Launcher(QMainWindow):
         except Exception as e:
             self.log("WARN :: 切换模式后刷新列表失败：%s" % e)
         self.update_status()
+
+    def _sync_func_rail(self):
+        """客户端模式：左侧功能表只留「模组管理 / 玩家信息 / 日志管理」，服务端专属项置灰。
+
+        这几项改的都是**开服那台机器**上的东西（serverDZ.cfg / profiles / mpmissions），
+        客户端机器上根本没有，点了只会报错或改出无意义的空文件，所以直接禁用 + 写清原因。
+        """
+        lst = getattr(self, "func_list", None)
+        if lst is None:
+            return
+        srv_on = not getattr(self, "client_mode", False)
+        # 索引：0 模组管理 / 1 VPP管理 / 2 CFG设置 / 3 玩家信息 / 4 存档管理 / 5 日志管理 / 6 丧尸难度
+        allow_client = (0, 3, 5)
+        server_tip = {
+            1: ("VPP 凭证明文写在服务端 <profiles>/VPPAdminTools 下",
+                "客户端模式不可用：VPP 管理要改服务端的 profiles\\VPPAdminTools 凭证。"),
+            2: ("serverDZ.cfg 位于服务端目录",
+                "客户端模式不可用：CFG 设置改的是服务端的 serverDZ.cfg。"),
+            4: ("世界存档位于服务端 <地图>/storage_* 目录",
+                "客户端模式不可用：存档管理操作的是服务端的世界存档。"),
+            6: ("丧尸难度写进服务端的模组配置文件夹",
+                "客户端模式不可用：丧尸难度配置在服务端的模组配置文件里。"),
+        }
+        for i in range(lst.count()):
+            it = lst.item(i)
+            ok = srv_on or i in allow_client
+            flags = it.flags()
+            if ok:
+                flags |= Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                it.setForeground(0, QBrush(QColor("#c9d0de")))   # 恢复子项白灰（分类项不在此循环）
+            else:
+                flags &= ~(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                it.setForeground(0, QBrush(QColor("#3b4250")))
+            it.setFlags(flags)
+            if i in server_tip:
+                it.setToolTip(0, server_tip[i][0] if srv_on else server_tip[i][1])
+        self._sync_func_rail_tail()
+
+    def _sync_func_rail_tail(self):
+        """当前停留的页若被禁用，自动跳回「模组管理」，避免停在灰掉的空页上。"""
+        lst = getattr(self, "func_list", None)
+        if lst is None:
+            return
+        cur = lst.currentRow()
+        if cur < 0:
+            return
+        it = lst.item(cur)
+        if it is not None and not (it.flags() & Qt.ItemFlag.ItemIsEnabled):
+            lst.setCurrentRow(0)
 
     def _sync_server_buttons(self):
         """按「程序是否存在 + 是否客户端模式」统一设置三个主按钮的可用状态。"""
@@ -3089,10 +4022,10 @@ class Launcher(QMainWindow):
         port = self.port_edit.text().strip() or "2302"
         picked = self.lan_combo.currentData() if hasattr(self, "lan_combo") else None
         if isinstance(picked, dict):
-            return ("客户端模式", "✔ 已选服务器", "#3bff8b")
+            return ("客户端模式", "✔ 已选服务器", "#3fbf8f")
         if ip and ip not in ("127.0.0.1", "localhost"):
-            return ("客户端模式", "待连接 %s" % ip, "#00d4ff")
-        return ("客户端模式", "⚠ 未选服务器", "#ffc857")
+            return ("客户端模式", "待连接 %s" % ip, "#3fbf8f")
+        return ("客户端模式", "⚠ 未选服务器", "#ffd24d")
 
     # ---------- 局域网服务器扫描 ----------
     def _lan_ports(self):
@@ -3162,7 +4095,7 @@ class Launcher(QMainWindow):
             return
         self._lan_scanning = True
         self.btn_lan_scan.setEnabled(False)
-        self.btn_lan_scan.setText("…")
+        self.btn_lan_scan.setBusy(True, "#35c2d4", switch_text=True)
         self.lan_combo.setEnabled(False)
         self.log("LAN :: 开始扫描 %d 个地址 × %d 个端口（%s）…"
                  % (len(hosts), len(ports), ",".join(str(p) for p in ports)))
@@ -3175,7 +4108,7 @@ class Launcher(QMainWindow):
         self._lan_scanning = False
         self._lan_worker = None
         self.btn_lan_scan.setEnabled(True)
-        self.btn_lan_scan.setText("⟳")
+        self.btn_lan_scan.setBusy(False, switch_text=True)
         self.lan_combo.setEnabled(True)
         self.lan_combo.blockSignals(True)
         self.lan_combo.clear()
@@ -3293,9 +4226,13 @@ class Launcher(QMainWindow):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         holder = QWidget()
         holder.setObjectName("cfgHolder")
-        self.cfg_grid = QVBoxLayout(holder)
-        self.cfg_grid.setContentsMargins(2, 2, 8, 8)
-        self.cfg_grid.setSpacing(2)
+        holder.setAttribute(Qt.WA_StyledBackground, True)   # 让 QSS 的底色真的画出来
+        # 整页一张表：中文名 / 键名 / 值 / 单位 四列跨组共用，
+        # 列宽由内容最宽者决定（QGridLayout），窄窗口里靠 ElideLabel 省略而不是硬裁切
+        self.cfg_grid = QGridLayout(holder)
+        self.cfg_grid.setContentsMargins(2, 2, 10, 8)
+        self.cfg_grid.setHorizontalSpacing(12)
+        self.cfg_grid.setVerticalSpacing(0)
         scroll.setWidget(holder)
         vv.addWidget(scroll, 1)
         self.cfg_stack.addWidget(vis)
@@ -3456,7 +4393,7 @@ class Launcher(QMainWindow):
         over = str(self.cfg.get("vpp_admin_dir") or "").strip()
         if over:
             picks.append(Path(over))
-        prof = self.profiles_edit.text().strip() or "!Server-Profiles"
+        prof = self.profiles_edit.text().strip() or DEFAULT_PROFILE
         base = SERVER_EXE.parent / prof
         picks.append(base / "VPPAdminTools")
         picks.append(SERVER_EXE.parent / "VPPAdminTools")
@@ -3539,7 +4476,7 @@ class Launcher(QMainWindow):
     def _vpp_sync_state(self, *_args):
         if getattr(self, "_vpp_loading", False):
             return
-        RED, GREY, YELLOW, GREEN = "#ff8a97", "#4c8064", "#ffc857", "#3bff8b"
+        RED, GREY, YELLOW, GREEN = "#e5484d", "#7b8399", "#f0b429", "#3fbf8f"
 
         if not self._vpp_perm_ok:
             msg = ("✗ 目录不存在" if self.vpp_root is None
@@ -3988,11 +4925,11 @@ class Launcher(QMainWindow):
                 if c:
                     it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 if c == 0 and not r["name"]:
-                    it.setForeground(QBrush(QColor("#4c8064")))
+                    it.setForeground(QBrush(QColor("#7b8399")))
                 if c == 3 and not r["size"]:
-                    it.setForeground(QBrush(QColor("#4c8064")))
+                    it.setForeground(QBrush(QColor("#7b8399")))
                 if c == 2 and r["alive"]:
-                    it.setForeground(QBrush(QColor("#3bff8b")))
+                    it.setForeground(QBrush(QColor("#f0b429")))
                 it.setToolTip("玩家名：%s\nSteamID：%s\nUID：%s\n状态：%s\n数据：%s\n最后在线：%s\n日志：%s"
                               % (r["name"] or "未知（RPT 里没有该 UID 记录）", r["steam"] or "--",
                                  r["uid"], "存活" if r["alive"] else "死亡",
@@ -4198,12 +5135,12 @@ class Launcher(QMainWindow):
         self.btn_save_map.clicked.connect(self.apply_map_change)
         grid.addWidget(self.btn_save_map, 0, 2)
 
-        # 模组配置：留空=用默认 !Server-Profiles；「选择」=挑磁盘上已有的文件夹；「新建」=按地图生成专属目录
+        # 模组配置：留空=用默认 A_Profiles；「选择」=挑磁盘上已有的文件夹；「新建」=按地图生成专属目录
         self.profiles_edit = QLineEdit()
         self.profiles_edit.setMinimumWidth(220)
         self.profiles_edit.setPlaceholderText(
-            "留空=默认 !Server-Profiles；点「选择」挑已有文件夹，或点「新建」生成专属目录")
-        self.profiles_edit.setToolTip("服务端 -profiles 目录；留空用默认 !Server-Profiles。\n"
+            "留空=默认 A_Profiles；点「选择」挑已有文件夹，或点「新建」生成专属目录")
+        self.profiles_edit.setToolTip("服务端 -profiles 目录；留空用默认 A_Profiles。\n"
                                       "点「选择」可从磁盘上挑一个已经存在的文件夹（如 A_Profiles），\n"
                                       "DayZServer 目录内的存相对名，目录外的存绝对路径；\n"
                                       "也可以直接手打名字回车——目录不存在会自动新建，启动参数随之指定")
@@ -4227,7 +5164,7 @@ class Launcher(QMainWindow):
         note = QLabel(
             "约束规则：\n"
             "  1. 选地图后须点「保存」才真正更换（同步 CFG 的 template + 自动备份）\n"
-            "  2. 模组配置留空 = 使用默认目录 !Server-Profiles（同样会自动新建）\n"
+            "  2. 模组配置留空 = 使用默认目录 A_Profiles（同样会自动新建）\n"
             "  3. 点「选择」= 从磁盘挑一个已有的模组配置文件夹（选完即与当前地图绑定）；\n"
             "     DayZServer 目录内的存相对名（-profiles=A_Profiles），目录外的存绝对路径\n"
             "  4. 纯净包没有模组配置文件夹：软件会按输入框里的名字自动新建，启动参数 -profiles= 随之指定；\n"
@@ -4349,6 +5286,62 @@ class Launcher(QMainWindow):
         h.addWidget(b_back)
         lay.addWidget(tools)
 
+        # 目标配置文件夹：默认跟随 CFG 的 -profiles，也可以指向别的模组配置文件夹
+        sel = QWidget()
+        sel.setFixedHeight(30)
+        hs = QHBoxLayout(sel)
+        hs.setContentsMargins(0, 0, 0, 0)
+        hs.setSpacing(6)
+        lbl = QLabel("目标配置文件夹")
+        lbl.setObjectName("inediaKey")
+        hs.addWidget(lbl)
+        self.inedia_prof = QComboBox()
+        self.inedia_prof.setObjectName("statCombo")
+        self.inedia_prof.setFixedHeight(24)
+        self.inedia_prof.setMinimumWidth(270)
+        self.inedia_prof.setToolTip(
+            "这份难度写到哪个模组配置文件夹（即 <profiles>\\Inedia\\%s）。\n"
+            "第一项「跟随 CFG」= 用 CFG 页里模组配置输入框当前的值；\n"
+            "下拉里的其它项 = DayZServer 目录下已有的模组配置文件夹\n"
+            "（含 Inedia / ExpansionMod / VPPAdminTools / storage_1 的都会被列出来）；\n"
+            "点「浏览」可临时指定任意目录（含服务器目录之外的绝对路径）。\n"
+            "选择会被记住，下次打开仍是这个目标。" % INEDIA_FILE)
+        self.inedia_prof.currentIndexChanged.connect(self.on_inedia_profile_changed)
+        hs.addWidget(self.inedia_prof)
+        b_pick = QPushButton("[>] 浏览")
+        b_pick.setObjectName("subTab")
+        b_pick.setToolTip("从磁盘挑一个模组配置文件夹当作本次难度的目标")
+        b_pick.clicked.connect(self.browse_inedia_profile)
+        hs.addWidget(b_pick)
+        self.inedia_prof_hint = QLabel("")
+        self.inedia_prof_hint.setObjectName("inediaDesc")
+        self.inedia_prof_hint.setWordWrap(False)
+        hs.addWidget(self.inedia_prof_hint, 1)
+        lay.addWidget(sel)
+
+        # 玩家疼痛总闸（独立于三档丧尸难度）：Inedia 自带疼痛系统会导致
+        # 与 Terje 医疗的伤情等级叠加，治完一处仍显示受伤。关掉后由 TJ 独立接管。
+        painrow = QWidget()
+        painrow.setFixedHeight(30)
+        ph = QHBoxLayout(painrow)
+        ph.setContentsMargins(0, 0, 0, 0)
+        ph.setSpacing(6)
+        self.chk_inedia_pain = QCheckBox("Inedia 疼痛系统")
+        self.chk_inedia_pain.setObjectName("modeToggle")
+        self.chk_inedia_pain.setFixedHeight(24)
+        self.chk_inedia_pain.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.chk_inedia_pain.setToolTip(
+            "对应 InediaInfectedAIConfig.json 的 Players.PainSystemIsActive（0/1）。\n"
+            "关闭后：Inedia 的疼痛/耳鸣/画面模糊/EOnDamage 伤情覆盖全部停用，\n"
+            "伤情表现由 Terje 医疗独立接管，避免「TJ 治完还要再等 Inedia 疼痛消退」。\n"
+            "开启 = 1（模组默认），关闭 = 0。三档丧尸难度不受影响。")
+        self.chk_inedia_pain.stateChanged.connect(self.on_inedia_pain_changed)
+        ph.addWidget(self.chk_inedia_pain)
+        self.inedia_pain_hint = QLabel("")
+        self.inedia_pain_hint.setObjectName("inediaDesc")
+        ph.addWidget(self.inedia_pain_hint, 1)
+        lay.addWidget(painrow)
+
         cards = QHBoxLayout()
         cards.setSpacing(8)
         self.inedia_cards = {}
@@ -4426,18 +5419,160 @@ class Launcher(QMainWindow):
         return inedia_probe(self.inedia_target())
 
     def inedia_target(self):
-        return inedia_target_path(self.resolve_profile_name())
+        """难度写到哪份配置：页内选择的文件夹优先，没选就跟随 CFG 的 -profiles。"""
+        ov = (self.cfg.get("inedia_profile") or "").strip()
+        return inedia_target_path(ov or self.resolve_profile_name())
+
+    # ---------- 丧尸难度 · 目标配置文件夹选择 ----------
+    def _inedia_profile_candidates(self):
+        """DayZServer 下所有「可能是模组配置文件夹」的目录，供难度页下拉选择。
+
+        判定：带 Inedia / ExpansionMod / VPPAdminTools / storage_1 / db 任一特征，
+        或者是空目录（刚建好的配置文件夹）；@ 开头的模组包与系统目录一律排除。
+        """
+        base = SERVER_EXE.parent
+        names = []
+        cur = self.resolve_profile_name()
+        if cur:
+            names.append(cur)
+        try:
+            for d in sorted(base.iterdir(), key=lambda p: p.name.lower()):
+                n = d.name
+                if not d.is_dir() or n.startswith((".", "@")) or n in PROFILE_SKIP or n in names:
+                    continue
+                try:
+                    like = ((d / INEDIA_SUBDIR).is_dir()
+                            or (d / "expansion").is_dir()
+                            or (d / "VPPAdminTools").is_dir()
+                            or (d / "storage_1").is_dir()
+                            or (d / "db").is_dir())
+                    if not like:
+                        like = not any(d.iterdir())      # 空目录也列出来，方便先选后建
+                except OSError:
+                    like = False
+                if like:
+                    names.append(n)
+        except OSError:
+            pass
+        saved = (self.cfg.get("inedia_profile") or "").strip()
+        if saved and saved not in names:
+            names.append(saved)          # 手动指定的目录就算不在 server 根下也要能选回去
+        return names
+
+    def _fill_inedia_profiles(self):
+        """重建下拉：第 0 项固定「跟随 CFG」，之后是磁盘上已存在的模组配置文件夹。"""
+        combo = getattr(self, "inedia_prof", None)
+        if combo is None:
+            return
+        cur = self.resolve_profile_name()
+        saved = (self.cfg.get("inedia_profile") or "").strip()
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.addItem("跟随 CFG 设置（%s）" % cur, "")
+            for name in self._inedia_profile_candidates():
+                if name == cur:
+                    continue             # 已被「跟随」项覆盖，不重复列
+                combo.addItem(name, name)
+            idx = combo.findData(saved) if saved else 0
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+        finally:
+            combo.blockSignals(False)
+        self._update_inedia_prof_hint()
+
+    def _update_inedia_prof_hint(self):
+        lbl = getattr(self, "inedia_prof_hint", None)
+        if lbl is None:
+            return
+        p = self.inedia_target()
+        ok = p.is_file()
+        # 只显示文件名：窄窗口下整条路径会被右边缘切掉，完整路径放 tooltip
+        lbl.setText("✔ " + p.name if ok else "✘ 该文件夹还没有 Inedia 配置")
+        lbl.setStyleSheet("color:#3fbf8f;" if ok else "color:#e5484d;")
+        lbl.setToolTip("%s\n%s" % (
+            p,
+            "该文件夹里已有 Inedia 配置" if ok else
+            "该文件夹里还没有 Inedia 配置：启动一次服务端后模组会自动生成"))
+        lbl.setMinimumWidth(0)
+
+    def on_inedia_profile_changed(self, idx):
+        combo = getattr(self, "inedia_prof", None)
+        if combo is None:
+            return
+        name = combo.itemData(idx) or ""
+        if (self.cfg.get("inedia_profile") or "") == name:
+            return
+        self.cfg["inedia_profile"] = name
+        self.save_config(quiet=True)
+        self.log("INEDIA :: 目标配置文件夹 → %s"
+                 % (name or "跟随 CFG（%s）" % self.resolve_profile_name()))
+        self.reload_inedia(quiet=True)
+
+    def browse_inedia_profile(self):
+        """浏览：选定任意模组配置文件夹（server 目录内记相对名，外面记绝对路径）。"""
+        base = SERVER_EXE.parent
+        try:
+            start = str(self.inedia_target().parent)
+        except Exception:
+            start = str(base)
+        chosen = QFileDialog.getExistingDirectory(
+            self, "选择丧尸难度的目标模组配置文件夹", start,
+            QFileDialog.Option.ShowDirsOnly | QFileDialog.Option.DontResolveSymlinks)
+        if not chosen:
+            self.log("INEDIA :: 已取消选择目标配置文件夹")
+            return
+        p = Path(chosen)
+        if not p.is_dir():
+            QMessageBox.warning(self, "选择配置文件夹", "该路径不是文件夹：\n%s" % p)
+            return
+        try:
+            rel = p.resolve().relative_to(base.resolve())
+        except Exception:
+            rel = None
+        if rel is not None:
+            if str(rel) in ("", "."):
+                QMessageBox.warning(
+                    self, "选择配置文件夹",
+                    "不能把 DayZServer 根目录本身当作模组配置目录，\n"
+                    "请选择它下面的某个子文件夹（例如 A_Profiles）。")
+                return
+            name = str(rel)
+        else:
+            name = str(p)
+        self.cfg["inedia_profile"] = name
+        self.save_config(quiet=True)
+        self._fill_inedia_profiles()
+        self.reload_inedia(quiet=True)
+        self.log("INEDIA :: 目标配置文件夹 → %s" % name)
 
     def reload_inedia(self, quiet=False):
         """读目标配置 + 基准 + 三档预设，刷新状态标签、卡片高亮与对照表。"""
+        self._fill_inedia_profiles()
         path = self.inedia_target()
         self.inedia_path = path
         cur, err = inedia_read(path)
 
+        # 疼痛闸门显示：blockSignals 防止刷新时 stateChanged 触发写回
+        chk = getattr(self, "chk_inedia_pain", None)
+        if chk is not None:
+            chk.blockSignals(True)
+            pv = inedia_pain_state(cur)
+            chk.setChecked(pv == 1)
+            chk.setEnabled(pv is not None)   # 缺 Players/PainSystemIsActive 键时禁用，不擅自补键
+            chk.blockSignals(False)
+            hint = getattr(self, "inedia_pain_hint", None)
+            if hint is not None:
+                if cur is None:
+                    hint.setText("")
+                else:
+                    hint.setText("关闭可消除与 Terje 医疗的伤情叠加（当前 %s）"
+                                 % ("开启 · 1" if pv == 1 else
+                                    ("关闭 · 0" if pv == 0 else "未配置该键")))
+
         if cur is None:
             self.inedia_base = None
             self.inedia_state.setText("✘ 未找到 %s" % INEDIA_FILE)
-            self.inedia_state.setStyleSheet("color:#ff5f56;")
+            self.inedia_state.setStyleSheet("color:#e5484d;")
             self.inedia_state.setToolTip("%s\n%s\n\n启动一次服务端后，模组会自动生成该文件。"
                                          % (path, err or ""))
             for name, info in getattr(self, "inedia_cards", {}).items():
@@ -4516,41 +5651,106 @@ class Launcher(QMainWindow):
             for key, label, ev, hv in INEDIA_TUNING:
                 if key not in INEDIA_CARD_KEYS:
                     continue
-                shown = ev if name == "easy" else (None if name == "medium" else hv)
-                if name == "medium":
-                    shown = zbase.get(key, {}).get("all") if isinstance(zbase.get(key), dict) else None
+                if name == "easy":
+                    shown = ev
+                elif name == "hard":
+                    shown = hv
+                else:  # medium
+                    shown = INEDIA_MEDIUM.get(key)
                 keys.append("%s  %s" % (label, self._num(shown)))
             info["key"].setText("\n".join(keys))
 
         label_map = {n: l for n, l, _d in INEDIA_LEVELS}
         if level:
             self.inedia_state.setText("● 当前生效：%s" % label_map[level])
-            self.inedia_state.setStyleSheet("color:#3bff8b;")
+            self.inedia_state.setStyleSheet("color:#f0b429;")
         else:
             self.inedia_state.setText("● 当前生效：自定义（与三档预设都不同）")
-            self.inedia_state.setStyleSheet("color:#ffcf4d;")
+            self.inedia_state.setStyleSheet("color:#ffd24d;")
         self.inedia_state.setToolTip("%s\n基准：%s" % (path, base_path))
 
         # 对照表
         self.inedia_table.setRowCount(len(INEDIA_TUNING))
         for i, (key, label, ev, hv) in enumerate(INEDIA_TUNING):
-            sb = zbase.get(key)
             sc = zcur.get(key)
-            bv = sb.get("all") if isinstance(sb, dict) else None
+            mv = INEDIA_MEDIUM.get(key)
             cv = sc.get("all") if isinstance(sc, dict) else None
             it_name = QTableWidgetItem(label)
             it_name.setToolTip(key)
             self.inedia_table.setItem(i, 0, it_name)
-            for c, val in ((1, hv), (2, bv), (3, ev), (4, cv)):
+            for c, val in ((1, hv), (2, mv), (3, ev), (4, cv)):
                 it = QTableWidgetItem(self._num(val))
                 it.setTextAlignment(Qt.AlignCenter)
                 if c == 4:
-                    same = (cv is not None and bv is not None and
-                            abs(float(cv) - float(bv)) < 1e-6)
-                    it.setForeground(QBrush(QColor("#3bff8b" if same else "#ffcf4d")))
+                    same = (cv is not None and mv is not None and
+                            abs(float(cv) - float(mv)) < 1e-6)
+                    it.setForeground(QBrush(QColor("#f0b429" if same else "#ffd24d")))
                 self.inedia_table.setItem(i, c, it)
         if not quiet:
             self.log("INEDIA :: %s | 档位=%s" % (path.name, level or "自定义"))
+
+    def on_inedia_pain_changed(self, state):
+        """切换玩家疼痛总闸：写当前配置 + base + 三档预设，保持档位判定不被冲掉。"""
+        chk = getattr(self, "chk_inedia_pain", None)
+        if chk is None or not chk.isEnabled():
+            return
+        enabled = (state == Qt.CheckState.Checked.value) if hasattr(Qt, "CheckState") else (state == 2)
+        path = getattr(self, "inedia_path", None) or self.inedia_target()
+        cur, err = inedia_read(path)
+        if cur is None:
+            HackerDialog(self, "无法修改", "读不到当前配置：\n%s\n\n%s" % (path, err or ""),
+                         ["知道了"]).exec()
+            self.reload_inedia(quiet=True)
+            return
+
+        old = inedia_pain_state(cur)
+        if old == (1 if enabled else 0):
+            return  # 状态没真变（例如 reload 的 programmatic 触发），不写盘
+
+        want = "开启（模组默认，Inedia 疼痛与 TJ 叠加）" if enabled else \
+               "关闭（Inedia 疼痛停用，伤情全由 Terje 医疗接管）"
+        running = self.server_proc is not None and self.server_proc.poll() is None
+        body = ("目标文件：\n%s\n\n玩家疼痛系统 → %s\n\n"
+                "同步写入：当前配置 + 基准 + 硬核/中等/休闲三档预设。\n"
+                "写入前自动留 .bak 备份；三档丧尸难度参数本身不变。\n%s"
+                % (path, want,
+                   "\n服务端正在运行：本次改动要重启服务端才生效。" if running else ""))
+        dlg = HackerDialog(self, "Inedia 疼痛系统 · " + ("开启" if enabled else "关闭"),
+                           body, ["应用", "取消"], default_index=0)
+        dlg.exec()
+        if dlg.result_index != 0:
+            self.log("INEDIA :: 已取消疼痛开关改动")
+            self.reload_inedia(quiet=True)
+            return
+
+        try:
+            new_cfg = inedia_with_pain(cur, enabled)
+            payload = inedia_serialize(new_cfg)
+            if path.is_file():
+                safe_backup(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payload)
+
+            # 同步基准与三档预设：它们原本由 base 派生，疼痛键须一并更新，
+            # 否则 inedia_probe 逐字节比对会把当前档位误判成「自定义」。
+            for p in [INEDIA_PRESET_DIR / "base.json"] + \
+                     [INEDIA_PRESET_DIR / ("%s.json" % n) for n, _l, _d in INEDIA_LEVELS]:
+                if p.is_file():
+                    pc, _pe = inedia_read(p)
+                    if pc is not None and inedia_pain_state(pc) != (1 if enabled else 0):
+                        if p.is_file():
+                            safe_backup(p)
+                        p.write_bytes(inedia_serialize(inedia_with_pain(pc, enabled)))
+        except Exception as e:
+            self.log("INEDIA :: 疼痛开关写入失败 %s" % e)
+            HackerDialog(self, "写入失败", "目标：\n%s\n\n错误：%s" % (path, e),
+                         ["知道了"]).exec()
+            self.reload_inedia(quiet=True)
+            return
+
+        self.log("INEDIA :: 玩家疼痛系统 → %s（%s）"
+                 % ("开启" if enabled else "关闭", path))
+        self.reload_inedia(quiet=True)
 
     def apply_inedia_level(self, name):
         path = getattr(self, "inedia_path", None) or self.inedia_target()
@@ -4593,7 +5793,8 @@ class Launcher(QMainWindow):
         dlg = HackerDialog(
             self, "以当前配置重建三档",
             "会把服务端当前的 Inedia 配置抓成基准：\n%s\n\n"
-            "所有手工调过的参数（含 %d 项之外的部分）都会成为新的「中等」依据。\n"
+            "基准作为结构骨架：%d 项难度参数之外的其余键随基准保留，\n"
+            "三档的 28 项难度参数都是固定值（休闲 / 中等 / 硬核）。\n"
             "目标配置本身不会被修改。" % (path, len(INEDIA_TUNING)),
             ["重建", "取消"], default_index=1)
         dlg.exec()
@@ -4642,12 +5843,12 @@ class Launcher(QMainWindow):
 
     def _run_cleanup(self, kind, out, dry):
         spec = CLEANUP_KINDS[kind]
-        colors = {"ok": "#3bff8b", "warn": "#ffb84d", "error": "#ff6b6b",
-                  "dim": "#4c8064", "info": "#7fe87f"}
+        colors = {"ok": "#3fbf8f", "warn": "#f0b429", "error": "#e5484d",
+                  "dim": "#7b8399", "info": "#35c2d4"}
 
         def report(level, text):
             out.append('<span style="color:%s">%s %s</span>' %
-                       (colors.get(level, "#7fe87f"), ts(), text))
+                       (colors.get(level, "#d5dae6"), ts(), text))
 
         out.clear()
         report("info", "▶ %s 开始（%s）" % (spec["title"], "仅预演" if dry else "实际清理"))
@@ -4684,6 +5885,11 @@ class Launcher(QMainWindow):
                  (spec["title"], deleted, human_size(freed)))
 
     def _on_func_changed(self, row):
+        lst = getattr(self, "func_list", None)
+        if lst is not None and 0 <= row < lst.count():
+            it = lst.item(row)
+            if it is not None and not (it.flags() & Qt.ItemFlag.ItemIsEnabled):
+                return          # 客户端模式下被置灰的服务端功能：点/按方向键都不切页
         self.func_stack.setCurrentIndex(max(0, row))
         if row == 1:                       # VPP 管理：进入时重新探测目录与文件
             if self.vpp_is_dirty():
@@ -4713,7 +5919,7 @@ class Launcher(QMainWindow):
         if bound:
             self.log("MAPCFG :: 当前地图已绑定模组配置 %s → %s" % (mission, bound))
         else:
-            self.log("MAPCFG :: 当前地图未绑定模组配置（留空=默认 !Server-Profiles）")
+            self.log("MAPCFG :: 当前地图未绑定模组配置（留空=默认 A_Profiles）")
 
     def _set_cfg_mode(self, visual):
         """兼容旧调用：True=可视化，False=文档。"""
@@ -4731,7 +5937,7 @@ class Launcher(QMainWindow):
         shown = ("" if (map_ok or not mission) else "✘ ") + (mission or "--")
         lbl_map.setText(lbl_map.fontMetrics().elidedText(
             shown, Qt.TextElideMode.ElideRight, avail))
-        lbl_map.setStyleSheet("color:#ff5f56;" if (mission and not map_ok) else "")
+        lbl_map.setStyleSheet("color:#e5484d;" if (mission and not map_ok) else "")
         lbl_map.setToolTip(
             ("%s\n目录：%s\n%s" % (mission, MISSION_DIR / mission,
                                   "✔ 地图目录存在" if map_ok else "✘ 地图目录不存在（服务端 mpmissions 缺失）"))
@@ -4740,7 +5946,7 @@ class Launcher(QMainWindow):
             # 客户端模式：地图与模组配置都在服务器那台机器上，本机不校验
             lbl_map.setText(lbl_map.fontMetrics().elidedText(
                 "由服务器决定", Qt.TextElideMode.ElideRight, avail))
-            lbl_map.setStyleSheet("color:#4c8064;")
+            lbl_map.setStyleSheet("color:#7b8399;")
             lbl_map.setToolTip("客户端模式：地图由服务器决定（-connect 后自动跟随），本机不校验 mpmissions。")
         # 模组配置：目录不存在就当场补建（纯净包本来没有这个文件夹），保证 -profiles= 有落点
         lbl_mod = self.status_labels["mods"]
@@ -4753,13 +5959,13 @@ class Launcher(QMainWindow):
         if self.client_mode:
             lbl_mod.setText(lbl_mod.fontMetrics().elidedText(
                 prof_name, Qt.TextElideMode.ElideRight, avail))
-            lbl_mod.setStyleSheet("color:#4c8064;")
+            lbl_mod.setStyleSheet("color:#7b8399;")
             lbl_mod.setToolTip("客户端模式：模组配置（-profiles）只在开服那台机器上用，\n"
                                "本机不创建、不校验 DayZServer\\%s。" % prof_name)
         else:
             lbl_mod.setText(lbl_mod.fontMetrics().elidedText(
                 ("" if prof_ok else "✘ ") + prof_name, Qt.TextElideMode.ElideRight, avail))
-            lbl_mod.setStyleSheet("color:#ff5f56;" if not prof_ok else "")
+            lbl_mod.setStyleSheet("color:#e5484d;" if not prof_ok else "")
             lbl_mod.setToolTip("%s\n目录：%s\n%s\n启动参数：-profiles=%s" % (
                 "当前地图绑定的专属配置" if self.profiles_edit.text().strip() else "默认模组配置（未绑定专属目录）",
                 pdir,
@@ -4776,12 +5982,12 @@ class Launcher(QMainWindow):
                 miss_cli = [Path(str(r)).name for r in self.list_items(self.mods_list)
                             if not (CLIENT_DIR / Path(str(r)).name).is_dir()]
                 lbl_m.setText("客 %d 条" % ct)
-                lbl_m.setStyleSheet("color:#ffcf4d;" if miss_cli else "")
+                lbl_m.setStyleSheet("color:#ffd24d;" if miss_cli else "")
                 lbl_m.setToolTip("客户端模式：只统计本机 DayZ 目录下已挂载的模组（%d 条）。%s"
                                  % (ct, ("\n缺：%s" % "、".join(miss_cli)) if miss_cli else ""))
             else:
                 bad = cp + cn + sp + sn
-                lbl_m.setStyleSheet("color:#ffcf4d;" if bad else "")
+                lbl_m.setStyleSheet("color:#ffd24d;" if bad else "")
                 lbl_m.setToolTip(
                     "模组：%d 条（两端齐全 %d / 缺一端 %d / 两端都缺 %d）\n"
                     "服务端模组：%d 条（两端齐全 %d / 缺一端 %d / 两端都缺 %d）%s"
@@ -4809,7 +6015,8 @@ class Launcher(QMainWindow):
                 "运行中 PID=%d" % self.server_proc.pid if running else "已停止")
             state, ready_txt, color = self._server_state(running)
         self.state_text.setText(state)
-        self.dot.setStyleSheet("color:%s;font-size:12pt;" % color)
+        # 「启动中」用 galaxy 移植的转圈灯，其余状态是实心点（每帧调用，set_state 幂等）
+        self.dot.set_state(color, state == "启动中")
         lbl = self.status_labels.get("ready")
         if lbl is not None:
             lbl.setText(ready_txt)
@@ -4829,23 +6036,23 @@ class Launcher(QMainWindow):
             # 客户端模式只关心客户端本体；服务端目录缺失是正常现象，不报红
             m_client = [(n, p) for n, p in env_missing() if n.startswith("客户端")]
             if m_client:
-                txt, color = "✘ 缺客户端(%d项)" % len(m_client), "#ff5f56"
+                txt, color = "✘ 缺客户端(%d项)" % len(m_client), "#e5484d"
                 tip = ("客户端模式下只校验客户端：\n"
                        + "\n".join("  · %s\n      %s" % (n, p) for n, p in m_client)
                        + "\n\n把 DayZ 目录放回 %s 后点「⟳ 刷新环境」。" % ROOT)
             else:
-                txt, color = "✔ 客户端就绪", "#3bff8b"
+                txt, color = "✔ 客户端就绪", "#3fbf8f"
                 tip = ("客户端模式：本机只当客户端，不校验 DayZServer 目录。\n"
                        "启动客户端会连「服务器状态」里的 IP:端口。")
         else:
             missing = env_missing()
             if missing:
-                txt, color = "✘ %s(%d项)" % (env_summary()[0], len(missing)), "#ff5f56"
+                txt, color = "✘ %s(%d项)" % (env_summary()[0], len(missing)), "#e5484d"
                 tip = ("缺少以下路径（整合包根目录 %s）：\n" % ROOT
                        + "\n".join("  · %s\n      %s" % (n, p) for n, p in missing)
                        + "\n\n把 DayZ / DayZServer 放回根目录后点「⟳ 刷新环境」。")
             else:
-                txt, color = "✔ 完整", "#3bff8b"
+                txt, color = "✔ 完整", "#3fbf8f"
                 tip = "客户端与服务端目录齐全。"
         if lbl.text() != txt:
             lbl.setText(txt)
@@ -4902,11 +6109,11 @@ class Launcher(QMainWindow):
                 p = CLIENT_DIR / nm
                 if p.is_dir():
                     it.setText(nm)
-                    it.setForeground(QBrush(QColor("#7fe87f")))
+                    it.setForeground(QBrush(QColor("#d5dae6")))
                     it.setToolTip("%s\n  %s\n（客户端模式：只挂本机 DayZ，不校验服务端）" % (nm, p))
                 else:
                     it.setText("%s  （客户端缺失）" % nm)
-                    it.setForeground(QBrush(QColor("#ff5f56")))
+                    it.setForeground(QBrush(QColor("#e5484d")))
                     it.setToolTip("%s\n客户端目录里找不到：\n  %s" % (nm, p))
             return
         pairs = ((self.mods_list, CLIENT_DIR, SERVER_DIR, "仅客户端"),
@@ -4919,16 +6126,16 @@ class Launcher(QMainWindow):
                 has_s = (secondary / nm).is_dir()
                 if has_p and has_s:
                     it.setText(nm)
-                    it.setForeground(QBrush(QColor("#7fe87f")))
+                    it.setForeground(QBrush(QColor("#d5dae6")))
                     it.setToolTip("%s\n  %s\n  %s" % (nm, primary / nm, secondary / nm))
                 elif has_p:
                     it.setText("%s  （%s）" % (nm, only_txt))
-                    it.setForeground(QBrush(QColor("#ffcf4d")))
+                    it.setForeground(QBrush(QColor("#ffd24d")))
                     it.setToolTip("%s 只存在于 %s，另一端缺失：\n  %s"
                                   % (nm, primary.name, secondary / nm))
                 else:
                     it.setText("%s  （两端均缺失）" % nm)
-                    it.setForeground(QBrush(QColor("#ff5f56")))
+                    it.setForeground(QBrush(QColor("#e5484d")))
                     it.setToolTip("%s\n两端都找不到：\n  %s\n  %s"
                                   % (nm, primary / nm, secondary / nm))
 
@@ -5133,7 +6340,7 @@ class Launcher(QMainWindow):
         r"DayZServer_x64_(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})\.RPT$", re.I)
 
     def _profile_dir(self):
-        prof = self.profiles_edit.text().strip() or "!Server-Profiles"
+        prof = self.profiles_edit.text().strip() or DEFAULT_PROFILE
         return SERVER_EXE.parent / prof
 
     def _latest_server_rpt(self):
@@ -5253,21 +6460,21 @@ class Launcher(QMainWindow):
                             self.log("READY :: 服务端已退出，日志显示存档与模组不匹配"
                                      "（%d 条 Scripted variables corrupted%s）"
                                      % (cnt, "，引擎 Crash" if crashed else ""))
-                            return "启动失败", "✘ 存档与模组不匹配", "#ff5f56"
+                            return "启动失败", "✘ 存档与模组不匹配", "#e5484d"
                     self._ready_cache = (now, None)
-            return "已停止", "--", "#4c8064"
+            return "已停止", "--", "#7b8399"
         now = time.time()
         stamp, verdict = self._ready_cache
         if verdict is None or now - stamp > 2.0:
             verdict = self._probe_ready()
             self._ready_cache = (now, verdict)
         if verdict == "failed":
-            return "启动失败", "✘ 任务脚本异常", "#ff5f56"
+            return "启动失败", "✘ 任务脚本异常", "#e5484d"
         if verdict == "corrupt":
-            return "启动失败", "✘ 存档与模组不匹配", "#ff5f56"
+            return "启动失败", "✘ 存档与模组不匹配", "#e5484d"
         if verdict == "ready":
-            return "启动成功", "✔ 可以启动客户端", "#3bff8b"
-        return "启动中", "加载世界 …", "#ffc857"
+            return "启动成功", "✔ 可以启动客户端", "#3fbf8f"
+        return "启动中", "加载世界 …", "#ffd24d"
 
     def _storage_dir(self):
         """当前地图的世界存档目录：mpmissions/<地图>/storage_1。"""
@@ -5335,6 +6542,7 @@ class Launcher(QMainWindow):
             if backup:
                 dst = sdir.with_name("storage_1.bak_" + datetime.now().strftime("%Y%m%d_%H%M%S"))
                 shutil.move(str(sdir), str(dst))
+                prune_backups(sdir, keep=1, include_dirs=True)   # 存档备份只留前一版
                 self.log("STORAGE :: 存档已改名备份 → %s（服务端下次启动重建世界）" % dst.name)
                 tip = "旧存档已改名备份：\n%s\n\n想还原就把它改回 storage_1。" % dst.name
             else:
@@ -5353,7 +6561,22 @@ class Launcher(QMainWindow):
 
     def make_list_box(self, title, hint, parent_layout, key):
         box = Panel(title, hint)
-        lst = QListWidget()
+        empty_text = {
+            "mods": (
+                "还没有链接任何模组\n\n"
+                "① 点下方「+ 链接模组文件夹」\n"
+                "   选一个装着 @模组 的文件夹\n"
+                "② 或右键空白处「导入 DayZ 目录下已安装模组」\n\n"
+                "链接只建目录，不复制文件；改一处两端同时生效。"
+            ),
+            "server_mods": (
+                "没有仅服务端模组\n\n"
+                "这里只放「客户端不需要」的模组，\n"
+                "它们只以 -serverMod 传给服务端。\n\n"
+                "两边都要用的通用模组请放左边「模组」。"
+            ),
+        }.get(key, "列表为空")
+        lst = EmptyHintList(empty_text)
         lst.setSelectionMode(QAbstractItemView.ExtendedSelection)
         lst.setToolTip("双击条目 = 解除链接：只拆客户端+服务端链接，模组实体保留在「模组」文件夹")
         # 双击条目直接解除链接（旧版是移入回收站，会丢实体）
@@ -5412,8 +6635,21 @@ class Launcher(QMainWindow):
         if not quiet:
             self.log("CFG :: 已载入 %s（%d 个字段）" % (SERVER_CFG.name, len(self.cfg_doc.keys())))
 
+    # 可视化表格的尺寸常量：列宽交给 QGridLayout 按内容算，这里只留下限
+    CFG_LABEL_MIN = 132        # 中文名一列的最小宽度
+    CFG_KEY_MIN = 96           # 键名一列的最小宽度（窄窗口时省略中间）
+    CFG_CTRL_MIN = 150         # 值控件一列的最小宽度（够放下 5 位数 + 微调箭头）
+    CFG_ROW_H = 28             # 单行高度（含 QSS 的 2px 上下内边距）
+
     def _render_cfg_fields(self):
-        """旧版风格：全部分组平铺为「分组表头 + 中文名/key/控件」行。"""
+        """全部分组平铺成一张表：分组表头 + 「中文名 / 键名 / 值 / 单位」四列。
+
+        旧版每行各自用 QHBoxLayout + 固定列宽（150/198），两个毛病：
+          1) 值控件不给最小宽度 → 带箭头按钮的 QSpinBox 被 QSS 的 padding 挤窄，
+             数字被硬裁成 "2("、"137("；选项框同理只露半个字；
+          2) 键名一列固定 198，`serverNightTimeAcceleration` 这类长键名直接被切掉尾巴。
+        改成一张跨组共用的 QGridLayout：列宽自动取最宽内容，行与行天然对齐。
+        """
         if not hasattr(self, "cfg_grid") or self.cfg_doc is None:
             return
         if not hasattr(self, "_cfg_hold"):
@@ -5428,12 +6664,22 @@ class Launcher(QMainWindow):
             for spec in FIELDS:
                 if spec.key in self.cfg_doc.keys():
                     self._make_control(spec)
+        g = self.cfg_grid
+        for r in range(g.rowCount()):                 # 清掉上一轮可能残留的行高
+            g.setRowMinimumHeight(r, 0)
+        g.setColumnMinimumWidth(0, self.CFG_LABEL_MIN)
+        g.setColumnMinimumWidth(1, self.CFG_KEY_MIN)
+        g.setColumnMinimumWidth(2, self.CFG_CTRL_MIN)
+        g.setColumnStretch(4, 1)        # 末列吃掉剩余宽度，值列不会被拉成一条
+        g.setVerticalSpacing(2)
         self.cfg_rows = []
         self.cfg_heads = []
+        r = 0
         for group in GROUP_ORDER:
             specs = [s for s in FIELDS if s.group == group and s.key in self.cfg_widgets]
             if not specs:
                 continue
+            # ---- 分组表头（跨 5 列） ----
             head = QWidget()
             hh = QHBoxLayout(head)
             hh.setContentsMargins(0, 10, 0, 4)
@@ -5445,54 +6691,50 @@ class Launcher(QMainWindow):
             hh.addWidget(name)
             hh.addStretch(1)
             hh.addWidget(num)
-            self.cfg_grid.addWidget(head)
+            g.addWidget(head, r, 0, 1, 5)
             self.cfg_heads.append((head, group, num, len(specs)))
+            r += 1
+            # ---- 字段行 ----
             for spec in specs:
-                row = QWidget()
-                row.setFixedHeight(30)
-                rh = QHBoxLayout(row)
-                rh.setContentsMargins(0, 0, 0, 0)
-                rh.setSpacing(10)
-                lab = QLabel(spec.label)
+                cells = []
+                lab = ElideLabel(spec.label, Qt.TextElideMode.ElideRight)
                 lab.setObjectName("cfgLabel")
-                lab.setFixedWidth(150)
-                key = QLabel(spec.key)
+                key = ElideLabel(spec.key, Qt.TextElideMode.ElideMiddle)
                 key.setObjectName("cfgKey")
-                key.setFixedWidth(198)
                 ctrl = self.cfg_widgets[spec.key]
                 ctrl.setObjectName("cfgInput")
-                tip = spec.hint or ""
-                if tip:
-                    tip = "%s\n%s" % (spec.key, tip)
-                    lab.setToolTip(tip)
-                    key.setToolTip(tip)
-                    ctrl.setToolTip(tip)
-                rh.addWidget(lab)
-                rh.addWidget(key)
-                rh.addWidget(ctrl, 0, Qt.AlignmentFlag.AlignVCenter)
-                if spec.kind == "bool":
-                    unit = QLabel("开" if ctrl.isChecked() else "关")
-                    unit.setObjectName("cfgUnit")
-                    unit.setFixedWidth(20)
-                    ctrl.toggled.connect(lambda on, u=unit: u.setText("开" if on else "关"))
-                    rh.addWidget(unit)
-                elif spec.unit:
-                    unit = QLabel(spec.unit)
-                    unit.setObjectName("cfgUnit")
-                    rh.addWidget(unit)
-                rh.addStretch(1)
-                self.cfg_grid.addWidget(row)
+                tip = "%s\n%s" % (spec.key, spec.hint) if spec.hint else spec.key
+                for w in (lab, key, ctrl):
+                    w.setToolTip(tip)
+                g.addWidget(lab, r, 0)
+                g.addWidget(key, r, 1)
+                if spec.kind == "text":
+                    # 文本类（服务器名 / 描述 / 地图任务）占满右侧剩余宽度
+                    ctrl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                    g.addWidget(ctrl, r, 2, 1, 3)
+                else:
+                    ctrl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+                    ctrl.setFixedWidth(self.CFG_CTRL_MIN)   # 统一宽度：数值/选项/开关左边界与右边界都齐
+                    g.addWidget(ctrl, r, 2)
+                    if spec.kind != "bool" and spec.unit:
+                        unit = QLabel(spec.unit)
+                        unit.setObjectName("cfgUnit")
+                        g.addWidget(unit, r, 3)
+                g.setRowMinimumHeight(r, self.CFG_ROW_H)
+                cells.extend([lab, key, ctrl])
                 hay = ("%s %s %s" % (spec.label, spec.key, spec.group)).lower()
-                self.cfg_rows.append((row, hay, group))
+                self.cfg_rows.append((cells, hay, group))
+                r += 1
         self.cfg_count_label.setText("共解析 %d 项" % len(self.cfg_widgets))
         self._filter_cfg_visual(self.cfg_search.text())
 
     def _filter_cfg_visual(self, text):
         q = text.strip().lower()
         hits = {}
-        for row, hay, group in getattr(self, "cfg_rows", []):
+        for cells, hay, group in getattr(self, "cfg_rows", []):
             ok = (q in hay) if q else True
-            row.setVisible(ok)
+            for w in cells:
+                w.setVisible(ok)       # QGridLayout 会把「整行都隐藏」的行高度收成 0
             hits[group] = hits.get(group, 0) + (1 if ok else 0)
         for head, group, num, total in getattr(self, "cfg_heads", []):
             n = hits.get(group, 0)
@@ -5517,7 +6759,7 @@ class Launcher(QMainWindow):
         elif spec.kind == "float":
             w = QDoubleSpinBox()
             w.setRange(spec.minimum, spec.maximum)
-            w.setDecimals(2)
+            w.setDecimals(1)            # 这些参数都是 0.1 步进，2 位小数显示成 "3.00" 太啰嗦
             w.setSingleStep(0.1)
             try:
                 w.setValue(float(val))
@@ -5539,8 +6781,7 @@ class Launcher(QMainWindow):
         else:  # text
             w = QLineEdit("" if val is None else str(val))
             w.setToolTip(spec.hint)
-            if spec.key == "template":
-                w.setMinimumWidth(240)
+            w.setMinimumWidth(200)      # 文本类跨 3 列，太短会看不见内容
         self.cfg_widgets[spec.key] = w
         return w
 
@@ -5590,6 +6831,7 @@ class Launcher(QMainWindow):
             return
         bak = SERVER_CFG.with_name(SERVER_CFG.name + ".bak")
         shutil.copy2(SERVER_CFG, bak)
+        prune_backups(SERVER_CFG, keep=1)
         self.log("CFG :: 已备份 → %s" % bak.name)
 
     def on_mission_changed(self, mission):
@@ -5732,7 +6974,7 @@ class Launcher(QMainWindow):
         if prof:
             detail = "· 模组配置：%s（与该地图绑定）" % prof
         else:
-            detail = "· 模组配置：默认 !Server-Profiles（不绑定）"
+            detail = "· 模组配置：默认 A_Profiles（不绑定）"
         reply = QMessageBox.question(
             self, "保存并更换地图",
             "确认更换地图为：%s\n\n"
@@ -5767,10 +7009,10 @@ class Launcher(QMainWindow):
             self.log("MAPCFG :: %s 绑定模组配置 %s" % (mission, prof))
         else:
             pmap.pop(mission, None)
-            self.log("MAPCFG :: %s 使用默认模组配置（!Server-Profiles）" % mission)
+            self.log("MAPCFG :: %s 使用默认模组配置（A_Profiles）" % mission)
         self.cfg["profile_map"] = pmap
         self.cfg["mission"] = mission
-        self.cfg["profiles"] = prof or "!Server-Profiles"
+        self.cfg["profiles"] = prof or DEFAULT_PROFILE
         self.save_config(quiet=True)
         ok, pdir, created = self.ensure_profile_dir(quiet=True)   # 换图/换配置后立刻建好新目录
         if created:
@@ -5780,8 +7022,8 @@ class Launcher(QMainWindow):
         self.update_status()
 
     def resolve_profile_name(self):
-        """当前生效的 -profiles 名字；留空回落默认 !Server-Profiles。"""
-        return self.profiles_edit.text().strip() or "!Server-Profiles"
+        """当前生效的 -profiles 名字；留空回落默认 A_Profiles（不再建 !Server-Profiles）。"""
+        return self.profiles_edit.text().strip() or DEFAULT_PROFILE
 
     def ensure_profile_dir(self, quiet=False, interactive=False):
         """确保 -profiles 指向的目录真实存在（纯净包本来没有这个文件夹，由软件代建）。
@@ -5813,7 +7055,7 @@ class Launcher(QMainWindow):
     def on_profiles_edited(self):
         """手改了模组配置名：立刻按新名字建目录，启动参数下次启动自动跟随。
 
-        留空也走这里：落成默认 !Server-Profiles 并建目录，参数才不会传空字符串。
+        留空也走这里：落成默认 A_Profiles 并建目录，参数才不会传空字符串。
         """
         ok, pdir, created = self.ensure_profile_dir(quiet=True)
         if created:
