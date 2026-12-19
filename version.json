@@ -1,13 +1,13 @@
 {
   "owner": "1049857372-droid",
   "repo": "dayz-launcher",
-  "tag": "v1.30.10",
-  "version": "1.30.10",
-  "asset_name": "DayZ-Launcher-v1.30.10.exe",
-  "url": "https://github.com/1049857372-droid/dayz-launcher/releases/download/v1.30.10/DayZ-Launcher-v1.30.10.exe",
-  "release_url": "https://github.com/1049857372-droid/dayz-launcher/releases/tag/v1.30.10",
+  "tag": "v1.30.12",
+  "version": "1.30.12",
+  "asset_name": "DayZ-Launcher-v1.30.12.exe",
+  "url": "https://github.com/1049857372-droid/dayz-launcher/releases/download/v1.30.12/DayZ-Launcher-v1.30.12.exe",
+  "release_url": "https://github.com/1049857372-droid/dayz-launcher/releases/tag/v1.30.12",
   "repo_url": "https://github.com/1049857372-droid/dayz-launcher",
-  "sha256": "676d63516a3381af3354d04e13d1879e487483b9505277c567d2e1a7b59dfb70",
-  "size": 25651810,
-  "notes": "服务器状态面板重构 / LAN 表双击直连进服 / 自动客户端模式 / 挂载显示修复 / 经济参数页"
+  "sha256": "d91df761e34d9e35caf18ff07b487d1d8a04c4bd985d5a122574a28a2a15008c",
+  "size": 28855831,
+  "notes": "新增钓鱼难度页 / Terje 设置页（三档一键切换）· 单实例唤回 · 修复钓鱼页闪退与重复启动白屏"
 }

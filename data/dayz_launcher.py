@@ -37,19 +37,19 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, QSize, QThread, Signal, QRectF
 from PySide6.QtGui import (
-    QFont, QGuiApplication, QColor, QBrush, QIcon,
+    QFont, QGuiApplication, QColor, QBrush, QIcon, QAction,
     QPainter, QPen, QPainterPath,
 )
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QLineEdit, QPushButton,
     QComboBox, QListWidget, QListWidgetItem, QFileDialog, QMessageBox,
     QVBoxLayout, QHBoxLayout, QGroupBox, QTextEdit, QPlainTextEdit,
-    QAbstractItemView, QFrame, QSizePolicy,
+    QAbstractItemView, QAbstractSpinBox, QFrame, QSizePolicy,
     QTabWidget, QScrollArea, QCheckBox, QSpinBox, QDoubleSpinBox,
     QDialog, QDialogButtonBox, QFormLayout, QStackedWidget, QGridLayout,
     QButtonGroup, QListView, QTreeView, QMenu,
     QTableWidget, QTableWidgetItem, QHeaderView,
-    QTreeWidget, QTreeWidgetItem,
+    QTreeWidget, QTreeWidgetItem, QSystemTrayIcon,
 )
 from PySide6.QtWidgets import QMessageBox as _QtMessageBox  # noqa: F401  (保留原类名供替换)
 
@@ -586,6 +586,64 @@ class HackerDialog(QDialog):
 
     def _choose(self, idx):
         self.result_index = idx
+        self.accept()
+
+
+class CloseActionDialog(QDialog):
+    """点窗口 X 时的选择框：最小化到系统托盘 / 直接退出，并勾选是否记住。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setObjectName("hackerDlg")
+        self.setWindowTitle("关闭启动器")
+        self.setMinimumWidth(540)
+        self.choice = None          # "tray" / "exit" / None(取消)
+        self.remember = True
+        v = QVBoxLayout(self)
+        v.setContentsMargins(16, 14, 16, 12)
+        v.setSpacing(10)
+
+        head = QLabel('<span style="color:#f0b429;">&#9654;</span>&nbsp; 关闭启动器')
+        head.setTextFormat(Qt.TextFormat.RichText)
+        head.setObjectName("dlgTitle")
+        v.addWidget(head)
+
+        line = QFrame()
+        line.setObjectName("dlgLine")
+        line.setFrameShape(QFrame.HLine)
+        v.addWidget(line)
+
+        body = QLabel(
+            "要退出程序，还是退出到系统托盘继续在后台运行？\n\n"
+            "· 退出到系统托盘：窗口隐藏，托盘图标仍在；左键点图标可恢复窗口，右键菜单点「退出」才完全结束。\n"
+            "· 直接关闭：启动器进程立即完全退出。")
+        body.setObjectName("dlgBody")
+        body.setWordWrap(True)
+        v.addWidget(body)
+
+        self.chk_remember = QCheckBox("记住我的选择，下次不再询问")
+        self.chk_remember.setChecked(True)
+        v.addWidget(self.chk_remember)
+
+        h = QHBoxLayout()
+        h.addStretch()
+        b_cancel = QPushButton("取消")
+        b_cancel.clicked.connect(self.reject)
+        h.addWidget(b_cancel)
+        b_exit = QPushButton("直接关闭")
+        b_exit.setObjectName("danger")
+        b_exit.clicked.connect(lambda: self._pick("exit"))
+        h.addWidget(b_exit)
+        b_tray = QPushButton("退出到系统托盘")
+        b_tray.setObjectName("primary")
+        b_tray.setDefault(True)
+        b_tray.clicked.connect(lambda: self._pick("tray"))
+        h.addWidget(b_tray)
+        v.addLayout(h)
+
+    def _pick(self, choice):
+        self.choice = choice
+        self.remember = bool(self.chk_remember.isChecked())
         self.accept()
 
 
@@ -1152,7 +1210,7 @@ SERVER_CFG = SERVER_DIR / "serverDZ.cfg"
 
 
 # ---------- 版本与自动更新 ----------
-APP_VERSION = "1.30.10"
+APP_VERSION = "1.30.12"
 UPDATE_OWNER = "1049857372-droid"
 UPDATE_REPO = "dayz-launcher"
 UPDATE_PAGE = "https://github.com/%s/%s/releases/latest" % (UPDATE_OWNER, UPDATE_REPO)
@@ -1883,8 +1941,9 @@ INEDIA_TUNING = (
     ("JumpAttackChance", "跳扑几率(%)", 0, 8),
     ("UpJumpChancePercent", "翻越障碍几率(%)", 35, 100),
     ("UpJumpHeightMax", "翻越高度上限(米)", 1.2, 2.0),
-    ("BreakingDoorsOpenChancePercent", "破门几率(%)", 12, 30),
+    ("BreakingDoorsOpenChancePercent", "破门几率(%)", 0, 30),
     ("BreakingDoorsDestroyAfterOpenChancePercent", "破门后直接损毁(%)", 5, 25),
+    ("ThrowingProjectilesHandlerIsActive", "丧尸投掷物品(1开/0关)", 0, 1),
     ("StunToPlayerChancePercent", "击晕玩家几率(%)", 4, 18),
     ("FastAttackToPlayerChancePercent", "快攻几率(%)", 15, 45),
     ("ScreamChancePercent", "嚎叫几率(%)", 3, 14),
@@ -1919,6 +1978,7 @@ INEDIA_MEDIUM = {
     "UpJumpHeightMax": 1.6,
     "BreakingDoorsOpenChancePercent": 20,
     "BreakingDoorsDestroyAfterOpenChancePercent": 14,
+    "ThrowingProjectilesHandlerIsActive": 1,
     "StunToPlayerChancePercent": 10,
     "FastAttackToPlayerChancePercent": 28,
     "ScreamChancePercent": 8,
@@ -1932,16 +1992,613 @@ INEDIA_LEVELS = (
     ("easy", "休闲", "视野短、反应慢、伤害低，单人跑图不窒息"),
 )
 
-# 卡片上摘要展示的 4 个代表参数（其余 24 项看下方对照表）
+# 多槽开关类参数：配置里是 map<string,bool>（如 {"all":0,"SurvivorBase":0}），
+# 套档时必须把所有槽统一写成本档值，否则 SurvivorBase 等细分槽残留旧值 → 关了还在扔。
+INEDIA_MULTI_SLOT_KEYS = frozenset({"ThrowingProjectilesHandlerIsActive"})
+
+# 卡片上摘要展示的 5 个代表参数（其余 24 项看下方对照表）
 INEDIA_CARD_KEYS = frozenset({
     "VisionRangeMultiplierDay", "SpeedLimitInChaseMode",
     "DamageToPlayerHealthMultiplier", "BreakingDoorsOpenChancePercent",
+    "ThrowingProjectilesHandlerIsActive",
 })
 
 
 def inedia_target_path(prof_name):
     """Inedia 配置的真实落点（跟随 -profiles 切换，不写死 A_Profiles）。"""
     return SERVER_EXE.parent / (prof_name or DEFAULT_PROFILE) / INEDIA_SUBDIR / INEDIA_FILE
+
+
+# ---------- 钓鱼难度三档（NY FunFishing / FC FishEquip / Terje Skills） ----------
+# 三份配置都在 <DayZServer>\<profiles>\ 下，跟随 -profiles 切换，不写死 A_Profiles：
+#   NY_FunFishing/NY_FunFishing.json   — 咬钩后绿区小游戏难度（命中次数/扫描时长/绿区宽度）
+#   FC_Mods/FC_Fish_Equip_config.json  — 鱼种出现概率 + 鱼竿损耗（只改 damageRod）
+#   TerjeSettings/Skills.cfg           — Terje 渔猎技能参数（基础钓中率/损耗/剖鱼时间等）
+# 策略：只覆盖三档表列出的键；鱼种概率、其它技能参数、配置注释一律不动。
+FISH_REL = {
+    "ny":    "NY_FunFishing/NY_FunFishing.json",
+    "fc":    "FC_Mods/FC_Fish_Equip_config.json",
+    "terje": "TerjeSettings/Skills.cfg",
+}
+FISH_LEVELS = (
+    ("hard",   "硬核", "接近原版：3 次命中 · 绿区 20% · 1.8 秒，鱼竿正常损耗"),
+    ("medium", "中等", "适中：2 次命中 · 绿区 45% · 4 秒，鱼竿损耗减半"),
+    ("easy",   "休闲", "极简：1 次命中 · 绿区 80% · 8 秒，鱼竿几乎不坏"),
+)
+FISH_LABEL = {k: l for k, l, _d in FISH_LEVELS}
+
+# NY 趣味钓鱼小游戏（脚本 clamp：命中≥1，扫描≤10000ms，绿区≤80）
+FISH_NY = {
+    "hard":   {"PerfectStrikes":3,"SweepDurationMs":1800,"GreenZoneWidthPercent":20.0,
+               "ZoneWidthOffsetPercent":5.0,"ImprovisedRodDifficultyPercent":15.0},
+    "medium": {"PerfectStrikes":2,"SweepDurationMs":4000,"GreenZoneWidthPercent":45.0,
+               "ZoneWidthOffsetPercent":3.0,"ImprovisedRodDifficultyPercent":8.0},
+    "easy":   {"PerfectStrikes":1,"SweepDurationMs":8000,"GreenZoneWidthPercent":80.0,
+               "ZoneWidthOffsetPercent":0.0,"ImprovisedRodDifficultyPercent":0.0},
+}
+# Terje 钓鱼技能：只列三档需要变化的键，其余（经验倍率等）保持原样
+FISH_TERJE = {
+    "hard":   {"FishingOverrideBaseCatchChance":0.25,"FishingOverrideRodDamage":5,
+               "FishingOverrideHookDamage":5,"FishingOverrideKnifeDamage":50,
+               "FishingOverrideFilletMinQuantity":0.2,"FishingOverrideSkinningTime":30},
+    "medium": {"FishingOverrideBaseCatchChance":0.5,"FishingOverrideRodDamage":3,
+               "FishingOverrideHookDamage":3,"FishingOverrideKnifeDamage":30,
+               "FishingOverrideFilletMinQuantity":0.35,"FishingOverrideSkinningTime":15},
+    "easy":   {"FishingOverrideBaseCatchChance":0.9,"FishingOverrideRodDamage":1,
+               "FishingOverrideHookDamage":1,"FishingOverrideKnifeDamage":10,
+               "FishingOverrideFilletMinQuantity":0.5,"FishingOverrideSkinningTime":5},
+}
+
+# 参数中文名（对照表第一列显示中文，英文键名放 tooltip，与丧尸难度一致）
+FISH_PARAM_LABEL = {
+    "PerfectStrikes": "完美命中次数",
+    "SweepDurationMs": "扫描时长(毫秒)",
+    "GreenZoneWidthPercent": "绿区宽度(%)",
+    "ZoneWidthOffsetPercent": "绿区浮动(%)",
+    "ImprovisedRodDifficultyPercent": "简易鱼竿难度(%)",
+    "FishingOverrideBaseCatchChance": "基础钓中率",
+    "FishingOverrideRodDamage": "鱼竿损耗",
+    "FishingOverrideHookDamage": "鱼钩损耗",
+    "FishingOverrideKnifeDamage": "刀具损耗",
+    "FishingOverrideFilletMinQuantity": "鱼片产量",
+    "FishingOverrideSkinningTime": "剖鱼耗时(秒)",
+    "damageRod": "鱼竿损耗(50种鱼)",
+}
+# 50 种鱼的原始鱼竿损耗（硬核基准；中等=减半最低2，休闲=全1）
+FISH_FC_DAMAGE = {
+    "Mackerel":5,"Carp":5,"Sardines":3,"Bitterlings":3,"WalleyePollock":7,
+    "SteelheadTrout":7,"Shrimp":1,"FC_Fish_Anchous":3,"FC_Fish_Angel":5,
+    "FC_Fish_Angelfish":7,"FC_Fish_Barracuda":10,"FC_Fish_Blow":7,
+    "FC_Fish_Bluegill":5,"FC_Fish_Bocachico":5,"FC_Fish_Rouch":5,
+    "FC_Fish_Butterfly":5,"FC_Fish_Carp":5,"FC_Fish_Catfish":7,"FC_Fish_Clown":5,
+    "FC_Fish_Demon":50,"FC_Fish_Forel":7,"FC_Fish_Gold":1,"FC_Fish_Mojarra":5,
+    "FC_Fish_Perch":5,"FC_Fish_PerchBass":7,"FC_Fish_PerchRed":5,
+    "FC_Fish_Pearlscale":5,"FC_Fish_Pirahna":6,"FC_Fish_Pikeperch":7,
+    "FC_Fish_Pike":15,"FC_Fish_Plecostomus":7,"FC_Fish_Scalar":3,
+    "FC_Fish_Snapper":5,"FC_Fish_Sunfish":5,"FC_Fish_Sword":7,
+    "FC_Fish_Other_Cucumber":1,"FC_Fish_Other_Krill":1,"FC_Fish_Stigray":7,
+    "FC_Fish_Shark_Corrupted":50,"FC_Fish_Sturgeon":15,"FC_Fish_Shark_Hammer":50,
+    "FC_Fish_Shark_Saw":50,"FC_Fish_Shark_Whale":50,"FC_Fish_Shark_White":50,
+    "FC_Fish_Other_Seastar":1,"FC_Fish_Other_Shell1":1,"FC_Fish_Other_Shell2":1,
+    "FC_Fish_Other_Shell3":1,"FC_Fish_Other_Skeleton":1,"Pot":1,
+}
+
+
+def fish_base(prof_name):
+    """钓鱼配置的档案根目录（跟随 -profiles）。"""
+    return SERVER_EXE.parent / (prof_name or DEFAULT_PROFILE)
+
+
+def fish_files(prof_name):
+    b = fish_base(prof_name)
+    return {k: b / v for k, v in FISH_REL.items()}
+
+
+def fish_missing(prof_name):
+    return [k for k, p in fish_files(prof_name).items() if not p.is_file()]
+
+
+def fish_probe(prof_name):
+    """按 NY 文件当前值推断档位；返回 hard/medium/easy 或 'custom'，缺失返回 None。"""
+    f = fish_files(prof_name)["ny"]
+    if not f.is_file():
+        return None
+    try:
+        ny = json.loads(f.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    sig = (ny.get("PerfectStrikes"), ny.get("SweepDurationMs"), ny.get("GreenZoneWidthPercent"))
+    for k, p in FISH_NY.items():
+        if sig == (p["PerfectStrikes"], p["SweepDurationMs"], p["GreenZoneWidthPercent"]):
+            return k
+    return "custom"
+
+
+def fish_init(prof_name, from_profile=None):
+    """从模板档案复制三个钓鱼配置到目标档案（含父目录），返回复制的键列表。"""
+    src_prof = from_profile or DEFAULT_PROFILE
+    done = []
+    for k, rel in FISH_REL.items():
+        src = SERVER_EXE.parent / src_prof / rel
+        dst = SERVER_EXE.parent / prof_name / rel
+        if not src.is_file():
+            raise RuntimeError("模板缺少文件：%s" % src)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(str(src), str(dst))
+        done.append(k)
+    return done
+
+
+def _fish_fc_damage(level, orig):
+    if level == "easy":
+        return 1
+    if level == "hard":
+        return orig
+    return max(2, min(8, round(orig / 2)))   # 中等：原值减半，最低 2 最高 8
+
+
+def fish_apply(prof_name, level, do_backup=True):
+    """把档位写入目标档案三个文件；返回 (备份路径列表, 影响项数)。"""
+    if level not in FISH_NY:
+        raise RuntimeError("未知档位：%s" % level)
+    miss = fish_missing(prof_name)
+    if miss:
+        raise RuntimeError("目标档案缺少文件：%s（请先从模板初始化）" % ", ".join(miss))
+    files = fish_files(prof_name)
+    backed = []
+
+    # 1) NY_FunFishing.json
+    if do_backup and files["ny"].is_file():
+        backed.append(safe_backup(files["ny"]))
+    ny = json.loads(files["ny"].read_text(encoding="utf-8"))
+    for k, v in FISH_NY[level].items():
+        ny[k] = v
+    files["ny"].write_text(json.dumps(ny, ensure_ascii=False, indent=4) + "\n", encoding="utf-8")
+
+    # 2) FC_Fish_Equip_config.json —— 只改 damageRod
+    if do_backup and files["fc"].is_file():
+        backed.append(safe_backup(files["fc"]))
+    fc = json.loads(files["fc"].read_text(encoding="utf-8"))
+    for item in fc.get("items", []):
+        name = item.get("name")
+        orig = FISH_FC_DAMAGE.get(name)
+        if orig is None:
+            item["damageRod"] = 1 if level == "easy" else (2 if level == "medium"
+                                                          else item.get("damageRod", 1))
+        else:
+            item["damageRod"] = _fish_fc_damage(level, orig)
+    files["fc"].write_text(json.dumps(fc, ensure_ascii=False, indent=4) + "\n", encoding="utf-8")
+
+    # 3) TerjeSettings/Skills.cfg —— 逐行替换数值，保留注释
+    if do_backup and files["terje"].is_file():
+        backed.append(safe_backup(files["terje"]))
+    txt = files["terje"].read_text(encoding="utf-8")
+    fields = FISH_TERJE[level]
+    for key, val in fields.items():
+        pat = re.compile(r"(Skills\." + re.escape(key) + r"\s*=\s*)([^;]+)(;)")
+        def repl(m):
+            vstr = format(val, "g")
+            if isinstance(val, float) and "." not in vstr:
+                vstr += ".0"
+            return m.group(1) + vstr + m.group(3)
+        txt, n = pat.subn(repl, txt)
+        if n == 0:
+            raise RuntimeError("Terje 配置中未找到字段：%s" % key)
+    files["terje"].write_text(txt, encoding="utf-8")
+
+    impacted = len(FISH_NY[level]) + len(fc.get("items", [])) + len(fields)
+    return backed, impacted
+
+
+def fish_restore(prof_name):
+    """把三个文件从各自最新的 .bak 还原，返回还原的键列表。"""
+    done = []
+    for k, p in fish_files(prof_name).items():
+        baks = sorted(p.parent.glob(p.name + ".bak_*"), key=lambda x: x.stat().st_mtime)
+        if baks:
+            shutil.copy2(str(baks[-1]), str(p))
+            done.append(k)
+    return done
+
+
+# ---------- Terje 设置三档（Core / Skills / Medicine） ----------
+# 配置文件在 <DayZServer>/<profiles>/TerjeSettings/ 下：
+#   Core.cfg / Skills.cfg / Medicine.cfg
+# 每行形如：Skills.ExperienceGainModifier = 1;   // [type: float; default: 1] 说明…
+# 三档：休闲 / 标准 / 硬核；「标准」= 全部关键项恢复行尾 [default] 默认值；
+# 只覆盖关键项，未列出的设置项任何档位都不改动；
+# 写盘只替换值这一段，缩进/等号空格/行尾注释/换行风格/BOM 全部原样保留。
+TERJE_DIR = "TerjeSettings"
+TERJE_FILES = ("Core.cfg", "Skills.cfg", "Medicine.cfg")
+TERJE_LINE_RE = re.compile(
+    r"^(?P<indent>[ \t]*)(?P<key>[A-Za-z][A-Za-z0-9_]*\.[A-Za-z0-9_]+)"
+    r"(?P<eq>[ \t]*=[ \t]*)(?P<val>[^;]*?)(?P<end>[ \t]*;)(?P<tail>.*)$")
+TERJE_META_RE = re.compile(r"\[type:\s*([A-Za-z]+)\s*;\s*default:\s*([^\]]+?)\s*\]")
+
+TERJE_G_CORE = "核心 · Core"
+TERJE_G_SKILL = "技能 · 经验与规则"
+TERJE_G_SKILL2 = "技能 · 各系参数"
+TERJE_G_MED1 = "医疗 · 外伤与手术"
+TERJE_G_MED2 = "医疗 · 感染与脓毒症"
+TERJE_G_MED3 = "医疗 · 丧尸 / 状态与昏迷"
+TERJE_GROUPS = (TERJE_G_CORE, TERJE_G_SKILL, TERJE_G_SKILL2,
+                TERJE_G_MED1, TERJE_G_MED2, TERJE_G_MED3)
+
+
+@dataclass(frozen=True)
+class TerjeItem:
+    """一个关键设置项（页面展示 + 三档覆盖的最小单元）。"""
+    key: str
+    file: str
+    group: str
+    label: str
+    desc: str = ""
+    lo: float = 0.0
+    hi: float = 1.0
+    step: float = 0.05
+    decimals: int = 2
+    is_bool: bool = False
+
+
+def _tc(key, label, desc="", lo=0.0, hi=1.0, step=0.05, dec=2, b=False):
+    return TerjeItem(key, "Core.cfg", TERJE_G_CORE, label, desc, lo, hi, step, dec, b)
+
+
+def _ts(key, label, desc="", lo=0.1, hi=10.0, step=0.1, dec=2, b=False):
+    return TerjeItem(key, "Skills.cfg", TERJE_G_SKILL, label, desc, lo, hi, step, dec, b)
+
+
+def _ts2(key, label, desc="", lo=0.1, hi=5.0, step=0.1, dec=2, b=False):
+    return TerjeItem(key, "Skills.cfg", TERJE_G_SKILL2, label, desc, lo, hi, step, int(dec), b)
+
+
+def _tm(key, label, group, desc="", lo=0.0, hi=1.0, step=0.01, dec=3, b=False):
+    return TerjeItem(key, "Medicine.cfg", group, label, desc, lo, hi, step, dec, b)
+
+
+TERJE_ITEMS = (
+    # ---- 核心 -----------------------------------------------------------
+    _tc("Core.WaterDrainFromVomit", "呕吐掉水", "呕吐一次损失的水分", 0, 200, 5, 0),
+    _tc("Core.EnergyDrainFromVomit", "呕吐掉能量", "呕吐一次损失的能量", 0, 200, 5, 0),
+    _tc("Core.DetailedHealingHudBadges", "区分药物 HUD 图标", "开启后每种药物显示独立图标（休闲向）", b=True),
+    _tc("Core.DetailedDiseaseHudBadges", "区分疾病 HUD 图标", "开启后每种疾病显示独立图标", b=True),
+    _tc("Core.PersistBloodType", "血型持久化", "开启后玩家每次复活都是同一血型", b=True),
+    _tc("Core.FixKillOnDisconnect", "断线击杀昏迷者", "昏迷/被束缚时拔线直接判定死亡，防止逃惩罚", b=True),
+    # ---- 技能 · 经验与规则 ------------------------------------------------
+    _ts("Skills.AllowSkillsReset", "允许洗点", "玩家可在界面里重置技能点", b=True),
+    _ts("Skills.ResetAllOnDeath", "死亡清空技能", "死亡后技能与 perk 全部归零", b=True),
+    _ts("Skills.ExperienceGainModifier", "经验获取倍率", "全局技能经验倍率，2.5 = 2.5 倍"),
+    _ts("Skills.ExperienceLoseModifier", "死亡掉经验倍率", "死亡时扣除的经验倍率，0 = 不掉"),
+    _ts("Skills.ExperienceLoseOnResetPerks", "洗点经验返还比例", "洗点时返还多少已投入经验（0~1）", 0, 1, 0.05, 2),
+    _ts("Skills.AllowCraftingWithoutPerks", "无技能可制作", "开启后没学对应 perk 也能做，只是品质差", b=True),
+    _ts("Skills.SingleSkillbookReading", "技能书只读一次", "同一本书只能给同一技能加一次经验", b=True),
+    _ts("Skills.DeleteSkillbookAfterReading", "读完销毁技能书", "读完书后物品消失", b=True),
+    _ts("Skills.SkillbookExpModifier", "技能书经验倍率", "读书获得的经验倍率", 0.1, 10, 0.1, 2),
+    _ts("Skills.CraftingExpGain", "制作经验", "每次制作技能物品获得的经验", 0, 100, 1, 0),
+    # ---- 技能 · 各系参数 ------------------------------------------------
+    _ts2("Skills.AthleticCooldownModifier", "体力恢复冷却倍率", "越小体力回得越快（1.0 = 原版）", 1, 20, 0.5, 1),
+    _ts2("Skills.StealthZombiesVisibilityModifier", "丧尸发现倍率", "越小越难被丧尸盯上", 0.2, 5, 0.1, 2),
+    _ts2("Skills.StealthWolvesVisibilityModifier", "狼发现倍率", "越小越难被狼盯上", 0.2, 5, 0.1, 2),
+    _ts2("Skills.StealthBearsVisibilityModifier", "熊发现倍率", "越小越难被熊盯上", 0.2, 5, 0.1, 2),
+    _ts2("Skills.StealthPlayerNoiseModifier", "玩家噪音倍率", "越大越容易被丧尸/动物听到", 0.2, 5, 0.1, 2),
+    _ts2("Skills.SurvTemperatureModifier", "体温倍率", "越小越耐寒（降低环境温度影响）", 0, 2, 0.05, 2),
+    _ts2("Skills.FishingFishSizeModifier", "鱼获尺寸倍率", "影响可钓到的鱼的体型档位", 0, 2, 0.05, 2),
+    # ---- 医疗 · 外伤与手术 ------------------------------------------------
+    _tm("Medicine.VisceraEnabled", "启内脏损伤机制", TERJE_G_MED1, "关闭则没有内脏（器官）伤", b=True),
+    _tm("Medicine.VisceraHealthLose", "内脏每秒掉血", TERJE_G_MED1, "内脏受损时每秒损失的生命", 0, 1, 0.01, 3),
+    _tm("Medicine.VisceraBloodLose", "内脏每秒失血", TERJE_G_MED1, "内脏受损时每秒流失的血液", 0, 30, 0.5, 2),
+    _tm("Medicine.StubsEnabled", "启大出血机制", TERJE_G_MED1, "关闭则没有大出血（stub wound）", b=True),
+    _tm("Medicine.StubsBloodLose", "大出血每秒失血", TERJE_G_MED1, "大出血时每秒流失的血液", 0, 40, 1, 1),
+    _tm("Medicine.FirearmDammageVisceraChance", "枪伤致内脏概率", TERJE_G_MED1, "躯干中弹时触发内脏伤的概率", 0, 1, 0.01, 3),
+    _tm("Medicine.FirearmDammageSepsisChance", "枪伤致脓毒症概率", TERJE_G_MED1, "枪伤后引发脓毒症的概率", 0, 1, 0.01, 3),
+    _tm("Medicine.FirearmBulletThroughChance", "子弹贯穿概率", TERJE_G_MED1, "中弹后出现贯通伤的概率", 0, 1, 0.01, 3),
+    _tm("Medicine.FirearmArmorModifier", "护甲穿透倍率", TERJE_G_MED1, "弹道计算里的护甲穿透系数", 0, 3, 0.1, 2),
+    _tm("Medicine.ExplosionDammageContusionChance", "爆炸致脑震荡概率", TERJE_G_MED1, "受爆炸伤害时触发脑震荡的概率", 0, 1, 0.05, 2),
+    # ---- 医疗 · 感染与脓毒症 ----------------------------------------------
+    _tm("Medicine.DirtyBandageInfectionChance", "脏绷带感染率", TERJE_G_MED2, "用脏绷带包扎伤口的感染概率", 0, 1, 0.001, 4),
+    _tm("Medicine.DirtySutureInfectionChance", "脏缝合感染率", TERJE_G_MED2, "用脏缝合针处理伤口的感染概率", 0, 1, 0.001, 4),
+    _tm("Medicine.DirtySutureBandagedInfectionChance", "脏缝合+绷带感染率", TERJE_G_MED2, "缝合后再用脏绷带包扎的感染概率", 0, 1, 0.001, 4),
+    _tm("Medicine.BandagingSepsisChanceDH", "脏手包扎 → 脓毒症", TERJE_G_MED2, "未消毒的手包扎时的脓毒症概率", 0, 1, 0.01, 3),
+    _tm("Medicine.BandagingSepsisChanceDG", "脏手套包扎 → 脓毒症", TERJE_G_MED2, "未消毒的医用手套包扎时的脓毒症概率", 0, 1, 0.01, 3),
+    _tm("Medicine.SurgerySepsisChanceDH", "脏手手术 → 脓毒症", TERJE_G_MED2, "未消毒的手做手术时的脓毒症概率", 0, 1, 0.01, 3),
+    _tm("Medicine.SurgerySepsisChanceDG", "脏手套手术 → 脓毒症", TERJE_G_MED2, "未消毒的医用手套手术时的脓毒症概率", 0, 1, 0.01, 3),
+    _tm("Medicine.DirtySyringeSepsisChance", "脏针筒 → 脓毒症", TERJE_G_MED2, "用脏注射器注射的感染概率", 0, 1, 0.01, 3),
+    _tm("Medicine.BearTrapSepsisChance", "捕兽夹 → 脓毒症", TERJE_G_MED2, "被捕兽夹夹伤后的脓毒症概率", 0, 1, 0.01, 3),
+    _tm("Medicine.RabiesWolfInfectedChance", "狼携带狂犬比例", TERJE_G_MED2, "狼生成时带狂犬病的概率", 0, 1, 0.01, 3),
+    _tm("Medicine.PoisonDirtyHandsConsumeChance", "脏手进食中毒率", TERJE_G_MED2, "脏手吃东西引发食物中毒的概率", 0, 1, 0.05, 2),
+    # ---- 医疗 · 丧尸 / 状态与昏迷 ------------------------------------------
+    _tm("Medicine.ZombieDammageBleedChance", "丧尸致出血概率", TERJE_G_MED3, "丧尸未格挡攻击造成出血的概率", 0, 1, 0.01, 3),
+    _tm("Medicine.ZombieDammageContusionChance", "丧尸致脑震荡概率", TERJE_G_MED3, "丧尸爆头伤害造成脑震荡的概率", 0, 1, 0.01, 3),
+    _tm("Medicine.ZombieDammageStubWoundChance", "丧尸致大出血概率", TERJE_G_MED3, "丧尸攻击造成大出血伤口的概率", 0, 1, 0.005, 3),
+    _tm("Medicine.ZombieDammageHematomaChance", "丧尸致瘀伤概率", TERJE_G_MED3, "丧尸攻击造成瘀伤的概率", 0, 1, 0.05, 2),
+    _tm("Medicine.ZombieDammageBleedVirusChance", "出血传丧尸病毒概率", TERJE_G_MED3, "因丧尸造成的出血而感染丧尸病毒的概率", 0, 1, 0.01, 3),
+    _tm("Medicine.ZombieDammageStubWoundVirusChance", "大出血传丧尸病毒概率", TERJE_G_MED3, "因丧尸造成的大出血而感染丧尸病毒的概率", 0, 1, 0.01, 3),
+    _tm("Medicine.WaterLowDamageModifier", "缺水伤害倍率", TERJE_G_MED3, "缺水掉血的强度倍率", 0, 1, 0.05, 2),
+    _tm("Medicine.EnergyLowDamageModifier", "饥饿伤害倍率", TERJE_G_MED3, "饥饿掉血的强度倍率", 0, 1, 0.05, 2),
+    _tm("Medicine.OverdoseUnconsciousChance", "药物过量昏迷率", TERJE_G_MED3, "过量服药 2 级时昏迷的概率", 0, 1, 0.005, 3),
+    _tm("Medicine.PainLevel3UncouncionChance", "剧痛昏迷率", TERJE_G_MED3, "3 级疼痛每秒昏迷的概率", 0, 1, 0.005, 3),
+    _tm("Medicine.KnockoutReviveByCPR", "CPR 可救昏迷", TERJE_G_MED3, "允许用 CPR 唤醒昏迷的玩家", b=True),
+    _tm("Medicine.KnockoutReviveByAdrnl", "肾上腺素可救昏迷", TERJE_G_MED3, "允许用肾上腺素针唤醒昏迷的玩家", b=True),
+    _tm("Medicine.KnockoutReviveByDefib", "除颤器可救昏迷", TERJE_G_MED3, "允许用除颤器唤醒昏迷的玩家", b=True),
+    _tm("Medicine.KnockoutFinisherCount", "击倒终结次数", TERJE_G_MED3, "昏迷时被终结击杀所需的攻击次数", 1, 10, 1, 0),
+)
+
+# 三档：(id, 名称, 副标题, 说明)
+TERJE_TIERS = (
+    ("hardcore", "硬核", "生存压迫",
+     "经验 ×0.5、死亡掉经验 ×2、洗点返还降到 0.2；感染/脓毒症/丧尸病毒概率上调，"
+     "外伤持续掉血更快；肾上腺素救不了昏迷，击倒终结只需 2 下。"),
+    ("standard", "标准", "模组默认",
+     "全部关键项恢复成 Terje 模组默认参数（行尾注释里的 [default] 值），平衡体验。"),
+    ("casual", "休闲", "轻松探索",
+     "经验 ×3、死亡掉经验 ×0.25、无技能也可制作；感染/脓毒症/丧尸病毒概率大幅下调，"
+     "外伤掉血变慢；击倒后更容易被拉起来。"),
+)
+TERJE_LABEL = {tid: label for tid, label, _sub, _desc in TERJE_TIERS}
+
+# 休闲 / 硬核只写「与默认不同」的项；标准档不写任何覆盖（= 全部回默认）
+TERJE_CASUAL = {
+    "Core.WaterDrainFromVomit": 30,
+    "Core.EnergyDrainFromVomit": 20,
+    "Core.DetailedHealingHudBadges": True,
+    "Skills.ExperienceGainModifier": 3,
+    "Skills.ExperienceLoseModifier": 0.25,
+    "Skills.ExperienceLoseOnResetPerks": 0.8,
+    "Skills.AllowCraftingWithoutPerks": True,
+    "Skills.SkillbookExpModifier": 2,
+    "Skills.AthleticCooldownModifier": 6,
+    "Skills.StealthZombiesVisibilityModifier": 1,
+    "Skills.StealthWolvesVisibilityModifier": 0.7,
+    "Skills.StealthBearsVisibilityModifier": 0.7,
+    "Skills.StealthPlayerNoiseModifier": 1,
+    "Medicine.VisceraHealthLose": 0.05,
+    "Medicine.VisceraBloodLose": 2,
+    "Medicine.StubsBloodLose": 6,
+    "Medicine.FirearmDammageVisceraChance": 0.08,
+    "Medicine.FirearmDammageSepsisChance": 0.01,
+    "Medicine.DirtyBandageInfectionChance": 0.001,
+    "Medicine.DirtySutureInfectionChance": 0.002,
+    "Medicine.DirtySutureBandagedInfectionChance": 0.001,
+    "Medicine.BandagingSepsisChanceDH": 0.08,
+    "Medicine.BandagingSepsisChanceDG": 0.05,
+    "Medicine.SurgerySepsisChanceDH": 0.3,
+    "Medicine.SurgerySepsisChanceDG": 0.3,
+    "Medicine.DirtySyringeSepsisChance": 0.05,
+    "Medicine.BearTrapSepsisChance": 0.05,
+    "Medicine.RabiesWolfInfectedChance": 0.08,
+    "Medicine.ZombieDammageBleedChance": 0.02,
+    "Medicine.ZombieDammageStubWoundChance": 0.002,
+    "Medicine.ZombieDammageBleedVirusChance": 0.1,
+    "Medicine.ZombieDammageStubWoundVirusChance": 0.3,
+    "Medicine.WaterLowDamageModifier": 0.1,
+    "Medicine.EnergyLowDamageModifier": 0.1,
+    "Medicine.OverdoseUnconsciousChance": 0.005,
+    "Medicine.PainLevel3UncouncionChance": 0.002,
+    "Medicine.KnockoutFinisherCount": 5,
+}
+TERJE_HARDCORE = {
+    "Core.WaterDrainFromVomit": 90,
+    "Core.EnergyDrainFromVomit": 70,
+    "Core.PersistBloodType": True,
+    "Core.DetailedHealingHudBadges": False,
+    "Skills.ExperienceGainModifier": 0.5,
+    "Skills.ExperienceLoseModifier": 2,
+    "Skills.ExperienceLoseOnResetPerks": 0.2,
+    "Skills.AllowCraftingWithoutPerks": False,
+    "Skills.SkillbookExpModifier": 0.5,
+    "Skills.AthleticCooldownModifier": 14,
+    "Skills.StealthZombiesVisibilityModifier": 2,
+    "Skills.StealthWolvesVisibilityModifier": 1.3,
+    "Skills.StealthBearsVisibilityModifier": 1.3,
+    "Skills.StealthPlayerNoiseModifier": 2,
+    "Medicine.VisceraHealthLose": 0.2,
+    "Medicine.VisceraBloodLose": 8,
+    "Medicine.StubsBloodLose": 18,
+    "Medicine.FirearmDammageVisceraChance": 0.35,
+    "Medicine.FirearmDammageSepsisChance": 0.1,
+    "Medicine.DirtyBandageInfectionChance": 0.012,
+    "Medicine.DirtySutureInfectionChance": 0.02,
+    "Medicine.DirtySutureBandagedInfectionChance": 0.012,
+    "Medicine.BandagingSepsisChanceDH": 0.4,
+    "Medicine.BandagingSepsisChanceDG": 0.25,
+    "Medicine.SurgerySepsisChanceDH": 0.9,
+    "Medicine.SurgerySepsisChanceDG": 0.9,
+    "Medicine.DirtySyringeSepsisChance": 0.35,
+    "Medicine.BearTrapSepsisChance": 0.35,
+    "Medicine.RabiesWolfInfectedChance": 0.45,
+    "Medicine.ZombieDammageBleedChance": 0.08,
+    "Medicine.ZombieDammageStubWoundChance": 0.02,
+    "Medicine.ZombieDammageBleedVirusChance": 0.4,
+    "Medicine.ZombieDammageStubWoundVirusChance": 0.95,
+    "Medicine.WaterLowDamageModifier": 0.35,
+    "Medicine.EnergyLowDamageModifier": 0.35,
+    "Medicine.OverdoseUnconsciousChance": 0.06,
+    "Medicine.PainLevel3UncouncionChance": 0.025,
+    "Medicine.KnockoutReviveByAdrnl": False,
+    "Medicine.KnockoutFinisherCount": 2,
+}
+TERJE_OVERRIDES = {"casual": TERJE_CASUAL, "standard": {}, "hardcore": TERJE_HARDCORE}
+TERJE_BY_KEY = {it.key: it for it in TERJE_ITEMS}
+for _tid, _ov in TERJE_OVERRIDES.items():
+    for _k in _ov:
+        if _k not in TERJE_BY_KEY:
+            raise RuntimeError("Terje 档位 %s 覆盖了表外的键：%s" % (_tid, _k))
+
+
+def terje_fmt_value(v, kind=""):
+    """把值格式化成 cfg 里的写法（true / false / 数字）。"""
+    if isinstance(v, bool) or kind == "bool":
+        return "true" if v else "false"
+    if isinstance(v, str):
+        return v.strip()
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return str(v)
+    if abs(f - round(f)) < 1e-9:
+        return str(int(round(f)))
+    s = ("%.6f" % f).rstrip("0").rstrip(".")
+    return s or "0"
+
+
+def _terje_num(s):
+    try:
+        return float(str(s).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def terje_same(a, b):
+    """bool / 数字 / 字符串按语义比较（1 与 1.0 算相同）。"""
+    sa, sb = str(a).strip().lower(), str(b).strip().lower()
+    if sa == sb:
+        return True
+    na, nb = _terje_num(sa), _terje_num(sb)
+    if na is not None and nb is not None:
+        return abs(na - nb) < 1e-9
+    return False
+
+
+def terje_base(prof_name):
+    """TerjeSettings 目录（跟随 -profiles）。"""
+    return SERVER_EXE.parent / (prof_name or DEFAULT_PROFILE) / TERJE_DIR
+
+
+def terje_missing(prof_name):
+    d = terje_base(prof_name)
+    return [f for f in TERJE_FILES if not (d / f).is_file()]
+
+
+def terje_read_file(path, fname):
+    """解析一份 .cfg，返回 {key: {file, value, kind, default, lineno}}。"""
+    out = {}
+    if not path.is_file():
+        return out
+    text = path.read_text(encoding="utf-8", errors="replace")
+    for i, line in enumerate(text.splitlines()):
+        m = TERJE_LINE_RE.match(line.rstrip("\r\n"))
+        if not m:
+            continue
+        key = m.group("key")
+        val = m.group("val").strip()
+        mm = TERJE_META_RE.search(m.group("tail"))
+        kind = mm.group(1).strip().lower() if mm else ""
+        dflt = mm.group(2).strip() if mm else val
+        out[key] = {"file": fname, "value": val, "kind": kind, "default": dflt, "lineno": i}
+    return out
+
+
+def terje_read_all(settings_dir):
+    """读三份 cfg，合并成 {key: entry}。"""
+    d = Path(settings_dir)
+    all_e = {}
+    for f in TERJE_FILES:
+        all_e.update(terje_read_file(d / f, f))
+    return all_e
+
+
+def terje_target(tier, key, dflt, kind=""):
+    """某一档下某键的目标值（未覆盖 = 默认）。"""
+    ov = TERJE_OVERRIDES.get(tier, {})
+    if key in ov:
+        v = ov[key]
+        return terje_fmt_value(v, kind or ("bool" if isinstance(v, bool) else ""))
+    return dflt
+
+
+def terje_value_map(tier, entries):
+    out = {}
+    for it in TERJE_ITEMS:
+        e = entries.get(it.key)
+        if e is None:
+            continue
+        out[it.key] = terje_target(tier, it.key, e["default"], e["kind"])
+    return out
+
+
+def terje_detect(entries):
+    """当前文件对应哪一档：三档全匹配返回档位 id，都不匹配返回 custom；一个都没读到返回空串。"""
+    have = [it for it in TERJE_ITEMS if it.key in entries]
+    if not have:
+        return ""
+    for tid, _label, _sub, _desc in TERJE_TIERS:
+        ok = True
+        for it in have:
+            e = entries[it.key]
+            if not terje_same(e["value"], terje_target(tid, it.key, e["default"], e["kind"])):
+                ok = False
+                break
+        if ok:
+            return tid
+    return "custom"
+
+
+def terje_apply(settings_dir, values):
+    """把 values（键 → 目标值字符串）写进三份 cfg。
+
+    只改值有变化的那一行，保留缩进/等号空格/分号/行尾注释/换行风格/BOM；
+    写前对要改的文件留 .bak 备份（只保留最新一份）；没变化的文件不写也不备份。
+    返回 (changes, missing, backups, written)。
+    """
+    d = Path(settings_dir)
+    if not d.is_dir():
+        raise RuntimeError("目录不存在：%s" % d)
+    changes, missing, backups, written = [], [], [], []
+    for fname in TERJE_FILES:
+        path = d / fname
+        if not path.is_file():
+            continue
+        raw = path.read_bytes()
+        bom = raw[:3] == b"\xef\xbb\xbf"
+        body = raw[3:] if bom else raw
+        text = body.decode("utf-8", errors="replace")
+        lines = text.splitlines(keepends=True)
+        touched = False
+        for i, line in enumerate(lines):
+            bare = line.rstrip("\r\n")
+            ending = line[len(bare):]
+            m = TERJE_LINE_RE.match(bare)
+            if not m:
+                continue
+            key = m.group("key")
+            if key not in values:
+                continue
+            old = m.group("val").strip()
+            new = str(values[key]).strip()
+            if terje_same(old, new):
+                continue
+            lines[i] = (m.group("indent") + key + m.group("eq") + new
+                        + m.group("end") + m.group("tail") + ending)
+            changes.append((key, old, new, fname))
+            touched = True
+        if touched:
+            bk = safe_backup(path)
+            if bk is not None:
+                backups.append(bk)
+            out = (b"\xef\xbb\xbf" if bom else b"") + "".join(lines).encode("utf-8")
+            path.write_bytes(out)
+            written.append(path)
+    all_keys = set()
+    for fname in TERJE_FILES:
+        all_keys.update(terje_read_file(d / fname, fname).keys())
+    for k in values:
+        if k not in all_keys and k not in missing:
+            missing.append(k)
+    return changes, missing, backups, written
+
+
+def terje_restore(prof_name):
+    """把三份配置从各自最新的 .bak 备份还原，返回还原的文件名列表。"""
+    done = []
+    d = terje_base(prof_name)
+    for f in TERJE_FILES:
+        p = d / f
+        baks = [b for b in d.glob(f + ".bak_*") if b.is_file()]
+        baks.sort(key=lambda x: x.stat().st_mtime)
+        if baks:
+            shutil.copy2(str(baks[-1]), str(p))
+            done.append(f)
+    return done
 
 
 def inedia_read(path):
@@ -1993,15 +2650,23 @@ def inedia_apply(cfg, level):
     if not isinstance(z, dict):
         return out
     for row in INEDIA_TUNING:
-        slot = z.get(row[0])
+        key = row[0]
+        slot = z.get(key)
         if not (isinstance(slot, dict) and "all" in slot):
             continue
         if level == "easy":
-            slot["all"] = row[2]
+            val = row[2]
         elif level == "hard":
-            slot["all"] = row[3]
+            val = row[3]
         else:  # medium
-            slot["all"] = INEDIA_MEDIUM.get(row[0], row[2])
+            val = INEDIA_MEDIUM.get(key, row[2])
+        if key in INEDIA_MULTI_SLOT_KEYS:
+            # 开关类：所有细分槽（all / SurvivorBase / 各 zombie 类型）统一设成本档值
+            for k2 in list(slot.keys()):
+                slot[k2] = val
+            slot["all"] = val
+        else:
+            slot["all"] = val
     return out
 
 
@@ -3478,12 +4143,19 @@ class Launcher(QMainWindow):
         self._status_row_widgets = {}      # 状态面板各行 row 引用（key→row，用于模式 show/hide）
         self._lan_status_cache = ""        # 局域网互联状态快照（UDP 互联线程只读）
         self._lan_interop = None           # 局域网互联服务端线程
+        self._tray = None                  # 系统托盘图标（QSystemTrayIcon）
+        self._tray_menu = None             # 托盘右键菜单
+        self._tray_hint_shown = False      # 首次缩到托盘时的气泡提示只弹一次
+        self._explicit_quit = False        # True = 确实要退出（托盘菜单「退出」/ 已记住 exit）
         self.vpp_root = None              # 当前使用的 VPPAdminTools 目录
         self._vpp_perm_ok = False
         self._vpp_saved_ids = ""
         self._vpp_cred_state = VPP_MISSING
         self._vpp_loading = False
+        self._activate_timer = None       # 单实例：监听“再次启动”信号文件
         self.build_ui()
+        self._init_tray()
+        self._start_activate_watcher()
         self.apply_config()
         self._auto_client_mode_on_no_server()   # 纯客户端机（无 DayZServer）自动进客户端模式，不造服务端目录
         self._start_lan_interop()
@@ -3528,6 +4200,8 @@ class Launcher(QMainWindow):
             "client_mode": False,     # 客户端模式：本机只当客户端，连局域网服务器
             "update_auto_check": False,   # 启动时是否自动检查更新（默认手动：只有点按钮才联网）
             "inedia_profile": "",     # 丧尸难度的目标模组配置文件夹；空 = 跟随 CFG 的 -profiles
+            "fishing_profile": "",    # 钓鱼难度的目标模组配置文件夹；空 = 跟随 CFG 的 -profiles
+            "close_action": "",       # 关闭窗口(X)行为：""=首次询问并记住；"tray"=最小化到托盘；"exit"=直接退出
         }
 
     def load_config(self):
@@ -3906,6 +4580,8 @@ class Launcher(QMainWindow):
         self.func_stack.addWidget(self._build_logs_page())         # 5 日志管理（缓存+服日志+客日志 三合一）
         self.func_stack.addWidget(self._build_inedia_page())       # 6 丧尸难度（Inedia 三档）
         self.func_stack.addWidget(self._build_globals_page())      # 7 经济参数（db/globals.xml）
+        self.func_stack.addWidget(self._build_fishing_page())      # 8 钓鱼难度（NY/FC/Terje 三档）
+        self.func_stack.addWidget(self._build_terje_page())        # 9 Terje 设置（Core/Skills/Medicine 三档）
         body.addWidget(self.func_stack, 1)
         outer.addLayout(body, 1)
 
@@ -4343,6 +5019,8 @@ class Launcher(QMainWindow):
         g_mod = self.func_list.addGroup("模组配置")
         self.func_list.addPage("VPP管理", 1, g_mod)
         self.func_list.addPage("丧尸难度", 6, g_mod)
+        self.func_list.addPage("钓鱼难度", 8, g_mod)
+        self.func_list.addPage("Terje 设置", 9, g_mod)
         self.func_list.expandAllGroups()
         self.func_list.setCurrentRow(0)
         self.func_list.rowChanged.connect(self._on_func_changed)
@@ -4386,7 +5064,7 @@ class Launcher(QMainWindow):
         if lst is None:
             return
         srv_on = not getattr(self, "client_mode", False)
-        # 索引：0 模组管理 / 1 VPP管理 / 2 CFG设置 / 3 玩家信息 / 4 存档管理 / 5 日志管理 / 6 丧尸难度 / 7 经济参数
+        # 索引：0 模组管理 / 1 VPP管理 / 2 CFG设置 / 3 玩家信息 / 4 存档管理 / 5 日志管理 / 6 丧尸难度 / 7 经济参数 / 8 钓鱼难度 / 9 Terje 设置
         allow_client = (0, 3, 5)
         server_tip = {
             1: ("VPP 凭证明文写在服务端 <profiles>/VPPAdminTools 下",
@@ -4399,6 +5077,10 @@ class Launcher(QMainWindow):
                 "客户端模式不可用：丧尸难度配置在服务端的模组配置文件里。"),
             7: ("中央经济参数位于服务端 <地图>/db/globals.xml",
                 "客户端模式不可用：经济参数改的是服务端地图目录里的 db/globals.xml。"),
+            8: ("钓鱼配置写进服务端的模组配置文件夹",
+                "客户端模式不可用：钓鱼难度配置在服务端的模组配置文件里。"),
+            9: ("Terje 三档设置写进服务端 <profiles>/TerjeSettings",
+                "客户端模式不可用：Terje 设置改的是服务端的 Core / Skills / Medicine.cfg。"),
         }
         for i in range(lst.count()):
             it = lst.item(i)
@@ -6057,6 +6739,961 @@ class Launcher(QMainWindow):
         lay.addWidget(panel, 1)
         return page
 
+
+    # ---------- 钓鱼难度（NY FunFishing / FC FishEquip / Terje Skills） ----------
+    def _build_fishing_page(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(7)
+
+        tools = QWidget()
+        tools.setFixedHeight(30)
+        h = QHBoxLayout(tools)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(6)
+        self.fishing_state = QLabel("○ 未检测")
+        self.fishing_state.setObjectName("docState")
+        h.addWidget(self.fishing_state)
+        h.addStretch(1)
+        b_init = QPushButton("从 A_Profiles 初始化")
+        b_init.setObjectName("subTab")
+        b_init.setToolTip("当前档案缺少钓鱼配置时，从 A_Profiles 复制三个配置文件过来（含父目录）")
+        b_init.clicked.connect(self.init_fishing_profile)
+        h.addWidget(b_init)
+        b_restore = QPushButton("还原最新备份")
+        b_restore.setObjectName("subTab")
+        b_restore.setToolTip("把三个钓鱼配置从各自最新的 .bak 备份还原")
+        b_restore.clicked.connect(self.restore_fishing)
+        h.addWidget(b_restore)
+        lay.addWidget(tools)
+
+        # 目标配置文件夹：默认跟随 CFG 的 -profiles，也可指向别的档案
+        sel = QWidget()
+        sel.setFixedHeight(30)
+        hs = QHBoxLayout(sel)
+        hs.setContentsMargins(0, 0, 0, 0)
+        hs.setSpacing(6)
+        lbl = QLabel("目标配置文件夹")
+        lbl.setObjectName("inediaKey")
+        hs.addWidget(lbl)
+        self.fishing_prof = QComboBox()
+        self.fishing_prof.setObjectName("statCombo")
+        self.fishing_prof.setFixedHeight(24)
+        self.fishing_prof.setMinimumWidth(270)
+        self.fishing_prof.setToolTip(
+            "这份钓鱼难度写到哪个模组配置文件夹（即 <profiles>\\NY_FunFishing 等三处）。\n"
+            "第一项「跟随 CFG」= 用 CFG 页里模组配置输入框当前的值；\n"
+            "下拉里的其它项 = DayZServer 目录下已有的模组配置文件夹；\n"
+            "带 ✘ 的表示这个档案还缺钓鱼配置，点上方「从 A_Profiles 初始化」补齐。")
+        self.fishing_prof.currentIndexChanged.connect(self.on_fishing_profile_changed)
+        hs.addWidget(self.fishing_prof)
+        b_pick = QPushButton("[>] 浏览")
+        b_pick.setObjectName("subTab")
+        b_pick.setToolTip("从磁盘挑一个模组配置文件夹当作本次钓鱼难度的目标")
+        b_pick.clicked.connect(self.browse_fishing_profile)
+        hs.addWidget(b_pick)
+        self.fishing_prof_hint = QLabel("")
+        self.fishing_prof_hint.setObjectName("inediaDesc")
+        self.fishing_prof_hint.setWordWrap(False)
+        hs.addWidget(self.fishing_prof_hint, 1)
+        lay.addWidget(sel)
+
+        cards = QHBoxLayout()
+        cards.setSpacing(8)
+        self.fishing_cards = {}
+        for name, label, desc in FISH_LEVELS:
+            cards.addWidget(self._make_fishing_card(name, label, desc), 1)
+        lay.addLayout(cards)
+
+        panel = Panel("参数对照", "NY 小游戏 5 项 · Terje 渔猎 6 项 · 50 种鱼竿损耗；未列出的参数不改动")
+        self.fishing_table = QTableWidget(0, 5)
+        self.fishing_table.setObjectName("inediaTable")
+        self.fishing_table.setHorizontalHeaderLabels(["参数", "硬核", "中等", "休闲", "当前"])
+        self.fishing_table.verticalHeader().setVisible(False)
+        self.fishing_table.verticalHeader().setDefaultSectionSize(25)
+        self.fishing_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.fishing_table.setSelectionMode(QAbstractItemView.NoSelection)
+        self.fishing_table.setAlternatingRowColors(False)
+        hh = self.fishing_table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.Stretch)
+        for c in (1, 2, 3, 4):
+            hh.setSectionResizeMode(c, QHeaderView.Fixed)
+            self.fishing_table.setColumnWidth(c, 88)
+        panel.body.addWidget(self.fishing_table, 1)
+        lay.addWidget(panel, 1)
+        return page
+
+    def _make_fishing_card(self, name, label, desc):
+        card = QFrame()
+        card.setObjectName("inediaCard")
+        card.setAttribute(Qt.WA_StyledBackground, True)
+        card.setMinimumHeight(168)
+        v = QVBoxLayout(card)
+        v.setContentsMargins(11, 10, 11, 10)
+        v.setSpacing(7)
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        t = QLabel(label)
+        t.setObjectName("inediaTitle")
+        head.addWidget(t)
+        head.addStretch(1)
+        badge = QLabel("")
+        badge.setObjectName("inediaBadge")
+        head.addWidget(badge)
+        v.addLayout(head)
+        d = QLabel(desc)
+        d.setObjectName("inediaDesc")
+        d.setWordWrap(True)
+        v.addWidget(d)
+        key = QLabel("--")
+        key.setObjectName("inediaKey")
+        key.setWordWrap(True)
+        v.addWidget(key, 1)
+        b = QPushButton("应用这一档")
+        b.setObjectName("inediaApply")
+        b.clicked.connect(lambda: self.apply_fishing_level(name))
+        v.addWidget(b)
+        self.fishing_cards[name] = {"frame": card, "btn": b, "key": key, "badge": badge}
+        return card
+
+    def fishing_target(self):
+        """钓鱼难度写到哪个档案：页内选择优先，没选就跟随 CFG 的 -profiles。"""
+        ov = (self.cfg.get("fishing_profile") or "").strip()
+        return ov or self.resolve_profile_name()
+
+    def _fishing_candidates(self):
+        """DayZServer 下可能是模组配置文件夹的目录，供钓鱼页下拉选择。"""
+        base = SERVER_EXE.parent
+        names = []
+        cur = self.resolve_profile_name()
+        if cur:
+            names.append(cur)
+        try:
+            for d in sorted(base.iterdir(), key=lambda p: p.name.lower()):
+                n = d.name
+                if not d.is_dir() or n.startswith((".", "@")) or n in PROFILE_SKIP or n in names:
+                    continue
+                like = any((d / rel).is_file() for rel in FISH_REL.values())
+                if not like:
+                    try:
+                        like = not any(d.iterdir())   # 空目录也列出，方便先选后初始化
+                    except OSError:
+                        like = False
+                if like:
+                    names.append(n)
+        except OSError:
+            pass
+        saved = (self.cfg.get("fishing_profile") or "").strip()
+        if saved and saved not in names:
+            names.append(saved)
+        return names
+
+    def _fill_fishing_profiles(self):
+        box = getattr(self, "fishing_prof", None)
+        if box is None:
+            return
+        names = self._fishing_candidates()
+        saved = (self.cfg.get("fishing_profile") or "").strip()
+        box.blockSignals(True)
+        box.clear()
+        box.addItem("跟随 CFG（-profiles）", "")
+        for n in names:
+            ok = not fish_missing(n)
+            box.addItem(("✔ " if ok else "✘ ") + n, n)
+        idx = box.findData(saved)
+        box.setCurrentIndex(idx if idx >= 0 else 0)
+        box.blockSignals(False)
+        cur = self.fishing_target()
+        miss = fish_missing(cur)
+        hint = getattr(self, "fishing_prof_hint", None)
+        if hint is not None:
+            hint.setText(("✘ 缺少 %d 个配置，请先初始化" % len(miss)) if miss
+                         else "✔ 三个钓鱼配置齐全")
+        for n, info in getattr(self, "fishing_cards", {}).items():
+            info["btn"].setEnabled(not miss)
+
+    def on_fishing_profile_changed(self, idx):
+        box = getattr(self, "fishing_prof", None)
+        if box is None:
+            return
+        name = box.itemData(idx) or ""
+        if (self.cfg.get("fishing_profile") or "") == name:
+            self.reload_fishing(quiet=True)
+            return
+        self.cfg["fishing_profile"] = name
+        self.save_config(quiet=True)
+        self.log("FISH :: 目标配置文件夹 → %s" % (name or "跟随 CFG"))
+        self.reload_fishing(quiet=True)
+
+    def browse_fishing_profile(self):
+        d = QFileDialog.getExistingDirectory(
+            self, "选择钓鱼难度的目标模组配置文件夹", str(SERVER_EXE.parent))
+        if not d:
+            self.log("FISH :: 已取消选择目标配置文件夹")
+            return
+        name = Path(d).name
+        self.cfg["fishing_profile"] = name
+        self.save_config(quiet=True)
+        self._fill_fishing_profiles()
+        self.reload_fishing(quiet=True)
+        self.log("FISH :: 目标配置文件夹 → %s" % name)
+
+    def init_fishing_profile(self):
+        prof = self.fishing_target()
+        miss = fish_missing(prof)
+        if not miss:
+            HackerDialog(self, "无需初始化",
+                         "当前档案「%s」的三个钓鱼配置已齐全。\n目录：%s"
+                         % (prof, fish_base(prof)), ["知道了"]).exec()
+            return
+        if prof == DEFAULT_PROFILE:
+            HackerDialog(self, "模板档案缺文件",
+                         "当前目标就是模板档案 %s，但它自身缺少钓鱼配置：\n%s\n\n"
+                         "请先确认 A_Profiles 下三份配置齐全，再初始化其它档案。"
+                         % (DEFAULT_PROFILE, ", ".join(miss)), ["知道了"]).exec()
+            return
+        dlg = HackerDialog(
+            self, "初始化钓鱼配置",
+            "将把 %s 下的三个钓鱼配置复制到档案「%s」：\n%s\n\n%s\n\n"
+            "只复制缺失/已有的这三份文件，不改动其它内容。"
+            % (DEFAULT_PROFILE, prof, fish_base(prof),
+               "\n".join("  · " + FISH_REL[k] for k in miss)),
+            ["初始化", "取消"], default_index=0)
+        dlg.exec()
+        if dlg.result_index != 0:
+            self.log("FISH :: 已取消初始化")
+            return
+        try:
+            done = fish_init(prof, DEFAULT_PROFILE)
+        except Exception as e:
+            self.log("FISH :: 初始化失败 %s" % e)
+            HackerDialog(self, "初始化失败", str(e), ["知道了"]).exec()
+            return
+        self.log("FISH :: 已初始化 %d 个文件 → %s" % (len(done), prof))
+        self.reload_fishing(quiet=True)
+
+    def restore_fishing(self):
+        prof = self.fishing_target()
+        if fish_missing(prof):
+            HackerDialog(self, "无法还原", "当前档案缺少钓鱼配置，请先初始化。", ["知道了"]).exec()
+            return
+        dlg = HackerDialog(
+            self, "还原钓鱼配置",
+            "把档案「%s」的三个钓鱼配置从各自最新的 .bak 备份还原。\n"
+            "会覆盖当前三份文件的改动。" % prof,
+            ["还原", "取消"], default_index=1)
+        dlg.exec()
+        if dlg.result_index != 0:
+            self.log("FISH :: 已取消还原")
+            return
+        try:
+            done = fish_restore(prof)
+        except Exception as e:
+            self.log("FISH :: 还原失败 %s" % e)
+            return
+        self.log("FISH :: 已还原 %d 个文件（可能没有备份）" % len(done))
+        self.reload_fishing(quiet=True)
+
+    def reload_fishing(self, quiet=False):
+        """读目标档案 + 判定当前档位，刷新状态标签、卡片高亮与对照表。"""
+        self._fill_fishing_profiles()
+        prof = self.fishing_target()
+        miss = fish_missing(prof)
+        st = getattr(self, "fishing_state", None)
+        if st is None:
+            return
+        if miss:
+            st.setText("✘ 缺少 %d 个配置" % len(miss))
+            st.setStyleSheet("color:#e5484d;")
+            st.setToolTip("%s\n缺少：%s\n点「从 A_Profiles 初始化」补齐。"
+                          % (fish_base(prof), ", ".join(miss)))
+            for info in getattr(self, "fishing_cards", {}).values():
+                info["badge"].setText("")
+                info["key"].setText("--")
+                info["frame"].setProperty("on", "0")
+                info["frame"].style().unpolish(info["frame"])
+                info["frame"].style().polish(info["frame"])
+                info["btn"].setEnabled(False)
+            if getattr(self, "fishing_table", None) is not None:
+                self.fishing_table.setRowCount(0)
+            if not quiet:
+                self.log("FISH :: 未找到完整配置 %s" % fish_base(prof))
+            return
+
+        lvl = fish_probe(prof)
+        lv_name = {"hard": "硬核", "medium": "中等", "easy": "休闲",
+                   "custom": "自定义"}.get(lvl, "未检测")
+        st.setText("● 当前：%s" % lv_name)
+        st.setStyleSheet("color:#3fbf8f;" if lvl != "custom" else "color:#f0b429;")
+        st.setToolTip(str(fish_base(prof)))
+
+        for name, info in getattr(self, "fishing_cards", {}).items():
+            on = (name == lvl)
+            info["badge"].setText("● 当前" if on else "")
+            info["frame"].setProperty("on", "1" if on else "0")
+            info["frame"].style().unpolish(info["frame"])
+            info["frame"].style().polish(info["frame"])
+            info["btn"].setEnabled(True)
+            p, tj = FISH_NY[name], FISH_TERJE[name]
+            info["key"].setText(
+                "命中 %d · 绿区 %g%% · 扫描 %.1fs\n钓中率 %g · 竿损 %d"
+                % (p["PerfectStrikes"], p["GreenZoneWidthPercent"],
+                   p["SweepDurationMs"] / 1000.0,
+                   tj["FishingOverrideBaseCatchChance"], tj["FishingOverrideRodDamage"]))
+
+        # 对照表：参数 / 硬核 / 中等 / 休闲 / 当前
+        rows = []
+        for key in ("PerfectStrikes", "SweepDurationMs", "GreenZoneWidthPercent",
+                    "ZoneWidthOffsetPercent", "ImprovisedRodDifficultyPercent"):
+            rows.append((key, [FISH_NY[n][key] for n in ("hard", "medium", "easy")], "ny"))
+        for key in ("FishingOverrideBaseCatchChance", "FishingOverrideRodDamage",
+                    "FishingOverrideHookDamage", "FishingOverrideKnifeDamage",
+                    "FishingOverrideFilletMinQuantity", "FishingOverrideSkinningTime"):
+            rows.append((key, [FISH_TERJE[n][key] for n in ("hard", "medium", "easy")], "terje"))
+        rows.append(("damageRod", ["原版值", "原值÷2(最低2)", "全部=1"], "fc"))
+
+        cur_ny = {}
+        try:
+            cur_ny = json.loads(fish_files(prof)["ny"].read_text(encoding="utf-8"))
+        except Exception:
+            pass
+        cur_tj = ""
+        try:
+            cur_tj = fish_files(prof)["terje"].read_text(encoding="utf-8")
+        except Exception:
+            pass
+        tbl = getattr(self, "fishing_table", None)
+        if tbl is not None:
+            tbl.setRowCount(len(rows))
+            for i, (key, vals, src) in enumerate(rows):
+                it_name = QTableWidgetItem(FISH_PARAM_LABEL.get(key, key))
+                it_name.setToolTip(key)
+                tbl.setItem(i, 0, it_name)
+                for c, v in enumerate(vals, 1):
+                    it = QTableWidgetItem(self._num(v))
+                    it.setTextAlignment(Qt.AlignCenter)
+                    tbl.setItem(i, c, it)
+                if src == "ny":
+                    cv = cur_ny.get(key)
+                elif src == "terje":
+                    m = re.search(r"Skills\." + re.escape(key) + r"\s*=\s*([^;]+)", cur_tj)
+                    cv = m.group(1).strip() if m else None
+                else:
+                    cv = "见配置"
+                tbl.setItem(i, 4, QTableWidgetItem(str(cv) if cv is not None else "--"))
+
+    def apply_fishing_level(self, name):
+        prof = self.fishing_target()
+        miss = fish_missing(prof)
+        if miss:
+            HackerDialog(
+                self, "缺少配置",
+                "档案「%s」缺少：\n%s\n\n请先点上方「从 A_Profiles 初始化」。"
+                % (prof, "\n".join(FISH_REL[k] for k in miss)), ["知道了"]).exec()
+            return
+        label = FISH_LABEL.get(name, name)
+        running = self.server_proc is not None and self.server_proc.poll() is None
+        body = ("目标档案：%s\n目录：%s\n\n将写入「%s」档：\n"
+                "  · NY 小游戏 5 项\n  · Terje 渔猎 6 项\n  · 50 种鱼竿损耗\n"
+                "写入前会自动留 .bak 备份。\n%s"
+                % (prof, fish_base(prof), label,
+                   "\n服务端正在运行：本次改动要重启服务端才生效。" if running else ""))
+        dlg = HackerDialog(self, "切换钓鱼难度 · " + label, body, ["应用", "取消"], default_index=0)
+        dlg.exec()
+        if dlg.result_index != 0:
+            self.log("FISH :: 已取消，未改动配置")
+            return
+        try:
+            backed, impacted = fish_apply(prof, name, do_backup=True)
+        except Exception as e:
+            self.log("FISH :: 写入失败 %s" % e)
+            HackerDialog(self, "写入失败", "目标：%s\n\n错误：%s" % (fish_base(prof), e),
+                         ["知道了"]).exec()
+            return
+        self.log("FISH :: 已切换到 %s → %s（%d 项，备份 %d 份）"
+                 % (label, prof, impacted, len(backed)))
+        self.reload_fishing(quiet=True)
+
+
+    # ---------- Terje 设置（Core / Skills / Medicine 三档预设 + 参数微调） ----------
+    def _build_terje_page(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(7)
+
+        tools = QWidget()
+        tools.setFixedHeight(30)
+        h = QHBoxLayout(tools)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(6)
+        self.terje_state = QLabel("○ 未检测")
+        self.terje_state.setObjectName("docState")
+        h.addWidget(self.terje_state)
+        self.terje_dirty = QLabel("")
+        self.terje_dirty.setObjectName("docState")
+        h.addWidget(self.terje_dirty)
+        h.addStretch(1)
+        b_restore = QPushButton("还原最新备份")
+        b_restore.setObjectName("subTab")
+        b_restore.setToolTip("把 Core / Skills / Medicine 三份配置从各自最新的 .bak 备份还原")
+        b_restore.clicked.connect(self.restore_terje_backup)
+        h.addWidget(b_restore)
+        b_reload = QPushButton("重新载入")
+        b_reload.setObjectName("subTab")
+        b_reload.setToolTip("丢弃未应用的改动，按磁盘当前内容重读三份 Terje 配置")
+        b_reload.clicked.connect(lambda: self.reload_terje(quiet=True))
+        h.addWidget(b_reload)
+        self.btn_terje_apply = QPushButton("应用更改")
+        self.btn_terje_apply.setObjectName("primary")
+        self.btn_terje_apply.setFixedWidth(88)
+        self.btn_terje_apply.setToolTip("把下方表单当前值写入 TerjeSettings 三份配置（写前自动留 .bak 备份）")
+        self.btn_terje_apply.clicked.connect(self.apply_terje_changes)
+        h.addWidget(self.btn_terje_apply)
+        lay.addWidget(tools)
+
+        # 目标配置文件夹：默认跟随 CFG 的 -profiles，也可指向别的档案
+        sel = QWidget()
+        sel.setFixedHeight(30)
+        hs = QHBoxLayout(sel)
+        hs.setContentsMargins(0, 0, 0, 0)
+        hs.setSpacing(6)
+        lbl = QLabel("目标配置文件夹")
+        lbl.setObjectName("inediaKey")
+        hs.addWidget(lbl)
+        self.terje_prof = QComboBox()
+        self.terje_prof.setObjectName("statCombo")
+        self.terje_prof.setFixedHeight(24)
+        self.terje_prof.setMinimumWidth(270)
+        self.terje_prof.setToolTip(
+            "这份 Terje 设置写到哪个模组配置文件夹（即 <profiles>\\TerjeSettings\\*.cfg）。\n"
+            "第一项「跟随 CFG」= 用 CFG 页里模组配置输入框当前的值；\n"
+            "下拉里的其它项 = DayZServer 下已有 TerjeSettings 的档案文件夹；\n"
+            "带 ✘ 的表示这个档案缺 Core.cfg / Skills.cfg / Medicine.cfg。")
+        self.terje_prof.currentIndexChanged.connect(self.on_terje_profile_changed)
+        hs.addWidget(self.terje_prof)
+        b_pick = QPushButton("[>] 浏览")
+        b_pick.setObjectName("subTab")
+        b_pick.setToolTip("从磁盘挑一个模组配置文件夹（如 DayZServer\\A_Profiles）当作本次 Terje 设置的目标")
+        b_pick.clicked.connect(self.browse_terje_profile)
+        hs.addWidget(b_pick)
+        self.terje_prof_hint = QLabel("")
+        self.terje_prof_hint.setObjectName("inediaDesc")
+        self.terje_prof_hint.setWordWrap(False)
+        hs.addWidget(self.terje_prof_hint, 1)
+        lay.addWidget(sel)
+
+        # 三档卡片：点「套用这一档」只把预设填进下方表单（预览），点「应用更改」才写盘
+        cards = QHBoxLayout()
+        cards.setSpacing(8)
+        self.terje_cards = {}
+        summaries = {
+            "casual": "经验 ×3 · 感染↓↓ · 击倒终结 5 次",
+            "standard": "全部恢复 [default] 默认值",
+            "hardcore": "经验 ×0.5 · 感染↑↑ · 击倒终结 2 次",
+        }
+        for name, label, sub, desc in TERJE_TIERS:
+            cards.addWidget(self._make_terje_card(name, label, sub, desc, summaries.get(name, "")), 1)
+        lay.addLayout(cards)
+
+        panel = Panel("关键参数微调",
+                      "%d 项 · %d 组 · 未列出的设置项任何档位都不改动" % (len(TERJE_ITEMS), len(TERJE_GROUPS)))
+        self.terje_search = QLineEdit()
+        self.terje_search.setObjectName("cfgSearch")
+        self.terje_search.setPlaceholderText("搜索参数：中文名 / 键名 / 说明（如 经验、感染、Medicine.）")
+        self.terje_search.setFixedHeight(28)
+        self.terje_search.setClearButtonEnabled(True)
+        self.terje_search.textChanged.connect(self._filter_terje_rows)
+        panel.body.addWidget(self.terje_search)
+
+        scroll = QScrollArea()
+        scroll.setObjectName("terjeScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.terje_scroll = scroll
+        holder = QWidget()
+        holder.setObjectName("cfgHolder")
+        form = QVBoxLayout(holder)
+        form.setContentsMargins(6, 4, 10, 8)
+        form.setSpacing(2)
+        self.terje_controls = {}
+        self.terje_default_labels = {}
+        self.terje_row_widgets = {}
+        self.terje_group_widgets = {}
+        for g in TERJE_GROUPS:
+            gl = QLabel(g)
+            gl.setObjectName("cfgGroup")
+            gl.setStyleSheet("padding-top: 6px;")
+            form.addWidget(gl)
+            self.terje_group_widgets[g] = gl
+            for it in TERJE_ITEMS:
+                if it.group != g:
+                    continue
+                form.addWidget(self._make_terje_row(it))
+        form.addStretch(1)
+        scroll.setWidget(holder)
+        panel.body.addWidget(scroll, 1)
+        lay.addWidget(panel, 1)
+        return page
+
+    def _make_terje_row(self, it):
+        row = QWidget()
+        row.setFixedHeight(26)
+        h = QHBoxLayout(row)
+        h.setContentsMargins(4, 0, 0, 0)
+        h.setSpacing(8)
+        tip = it.key + ("\n" + it.desc if it.desc else "")
+        lbl = QLabel(it.label)
+        lbl.setObjectName("cfgLabel")
+        lbl.setToolTip(tip)
+        h.addWidget(lbl, 1)
+        d = QLabel("默认 --")
+        d.setObjectName("cfgKey")
+        d.setFixedWidth(92)
+        d.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        h.addWidget(d)
+        self.terje_default_labels[it.key] = d
+        if it.is_bool:
+            ctl = QCheckBox()
+            ctl.setToolTip(tip)
+            ctl.setFixedWidth(88)
+            ctl.toggled.connect(self._terje_on_edited)
+            h.addWidget(ctl)
+        elif it.decimals == 0:
+            ctl = QSpinBox()
+            ctl.setObjectName("cfgInput")
+            ctl.setRange(int(it.lo), int(it.hi))
+            ctl.setSingleStep(max(1, int(it.step)))
+            ctl.setFixedWidth(88)
+            ctl.setAlignment(Qt.AlignmentFlag.AlignRight)
+            ctl.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+            ctl.setToolTip(tip)
+            ctl.valueChanged.connect(self._terje_on_edited)
+            h.addWidget(ctl)
+        else:
+            ctl = QDoubleSpinBox()
+            ctl.setObjectName("cfgInput")
+            ctl.setDecimals(int(it.decimals))
+            ctl.setRange(float(it.lo), float(it.hi))
+            ctl.setSingleStep(float(it.step))
+            ctl.setFixedWidth(88)
+            ctl.setAlignment(Qt.AlignmentFlag.AlignRight)
+            ctl.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+            ctl.setToolTip(tip)
+            ctl.valueChanged.connect(self._terje_on_edited)
+            h.addWidget(ctl)
+        self.terje_controls[it.key] = ctl
+        self.terje_row_widgets[it.key] = row
+        return row
+
+    def _make_terje_card(self, name, label, sub, desc, summary):
+        card = QFrame()
+        card.setObjectName("inediaCard")
+        card.setAttribute(Qt.WA_StyledBackground, True)
+        card.setMinimumHeight(132)
+        v = QVBoxLayout(card)
+        v.setContentsMargins(11, 8, 11, 8)
+        v.setSpacing(3)
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        t = QLabel(label)
+        t.setObjectName("inediaTitle")
+        head.addWidget(t)
+        st = QLabel(sub)
+        st.setObjectName("inediaDesc")
+        head.addWidget(st)
+        head.addStretch(1)
+        badge = QLabel("")
+        badge.setObjectName("inediaBadge")
+        head.addWidget(badge)
+        v.addLayout(head)
+        d = QLabel(desc)
+        d.setObjectName("inediaDesc")
+        d.setWordWrap(True)
+        v.addWidget(d)
+        key = QLabel(summary)
+        key.setObjectName("inediaKey")
+        key.setWordWrap(True)
+        v.addWidget(key, 1)
+        b = QPushButton("套用这一档")
+        b.setObjectName("inediaApply")
+        b.setToolTip("把「%s」档的预设值填进下方表单（只预览、不写盘），确认后再点右上角「应用更改」" % label)
+        b.clicked.connect(lambda: self.preview_terje_tier(name))
+        v.addWidget(b)
+        self.terje_cards[name] = {"frame": card, "btn": b, "key": key, "badge": badge}
+        return card
+
+    def _filter_terje_rows(self, text):
+        q = (text or "").strip().lower()
+        vis = set()
+        for it in TERJE_ITEMS:
+            row = self.terje_row_widgets.get(it.key)
+            if row is None:
+                continue
+            hay = (it.label + " " + it.key + " " + it.desc).lower()
+            show = (not q) or (q in hay)
+            row.setVisible(show)
+            if show:
+                vis.add(it.key)
+        for g, gl in self.terje_group_widgets.items():
+            gl.setVisible(any(it.group == g and it.key in vis for it in TERJE_ITEMS))
+
+    def terje_target(self):
+        """Terje 设置写到哪个档案：页内选择优先，没选就跟随 CFG 的 -profiles。"""
+        ov = (self.cfg.get("terje_profile") or "").strip()
+        return ov or self.resolve_profile_name()
+
+    def _terje_candidates(self):
+        """DayZServer 下含 TerjeSettings 的模组配置文件夹，供 Terje 页下拉选择。"""
+        base = SERVER_EXE.parent
+        names = []
+        cur = self.resolve_profile_name()
+        if cur:
+            names.append(cur)
+        try:
+            for d in sorted(base.iterdir(), key=lambda p: p.name.lower()):
+                n = d.name
+                if not d.is_dir() or n.startswith((".", "@")) or n in PROFILE_SKIP or n in names:
+                    continue
+                if (d / TERJE_DIR).is_dir():
+                    names.append(n)
+        except OSError:
+            pass
+        saved = (self.cfg.get("terje_profile") or "").strip()
+        if saved and saved not in names:
+            names.append(saved)
+        return names
+
+    def _fill_terje_profiles(self):
+        box = getattr(self, "terje_prof", None)
+        if box is None:
+            return
+        names = self._terje_candidates()
+        saved = (self.cfg.get("terje_profile") or "").strip()
+        box.blockSignals(True)
+        box.clear()
+        box.addItem("跟随 CFG（-profiles）", "")
+        for n in names:
+            ok = not terje_missing(n)
+            box.addItem(("✔ " if ok else "✘ ") + n, n)
+        idx = box.findData(saved)
+        box.setCurrentIndex(idx if idx >= 0 else 0)
+        box.blockSignals(False)
+        cur = self.terje_target()
+        miss = terje_missing(cur)
+        hint = getattr(self, "terje_prof_hint", None)
+        if hint is not None:
+            hint.setText(("✘ 缺少 %d 个配置" % len(miss)) if miss
+                         else "✔ Terje 三份配置齐全")
+
+    def on_terje_profile_changed(self, idx):
+        box = getattr(self, "terje_prof", None)
+        if box is None:
+            return
+        name = box.itemData(idx) or ""
+        if (self.cfg.get("terje_profile") or "") == name:
+            self.reload_terje(quiet=True)
+            return
+        self.cfg["terje_profile"] = name
+        self.save_config(quiet=True)
+        self.log("TERJE :: 目标配置文件夹 → %s" % (name or "跟随 CFG"))
+        self.reload_terje(quiet=True)
+
+    def browse_terje_profile(self):
+        d = QFileDialog.getExistingDirectory(
+            self, "选择 Terje 设置的目标模组配置文件夹（如 A_Profiles）", str(SERVER_EXE.parent))
+        if not d:
+            self.log("TERJE :: 已取消选择目标配置文件夹")
+            return
+        p = Path(d)
+        name = p.parent.name if p.name == TERJE_DIR else p.name
+        self.cfg["terje_profile"] = name
+        self.save_config(quiet=True)
+        self._fill_terje_profiles()
+        self.reload_terje(quiet=True)
+        self.log("TERJE :: 目标配置文件夹 → %s" % name)
+
+    def _terje_sync_controls(self, entries):
+        """按文件当前值填表单（blockSignals）；范围按文件值放宽，避免被 clamp 成假改动。"""
+        for it in TERJE_ITEMS:
+            e = entries.get(it.key)
+            dlab = self.terje_default_labels.get(it.key)
+            ctl = self.terje_controls.get(it.key)
+            if ctl is None:
+                continue
+            ctl.blockSignals(True)
+            if e is None:
+                if dlab is not None:
+                    dlab.setText("默认 --")
+                ctl.setEnabled(False)
+                if it.is_bool:
+                    ctl.setChecked(False)
+                else:
+                    ctl.setValue(0)
+            else:
+                if dlab is not None:
+                    dlab.setText("默认 " + (e["default"] or "--"))
+                ctl.setEnabled(True)
+                val = e["value"]
+                if it.is_bool:
+                    ctl.setChecked(str(val).strip().lower() in ("true", "1", "yes"))
+                else:
+                    num = _terje_num(val)
+                    if num is None:
+                        num = _terje_num(e["default"])
+                    if num is None:
+                        num = float(it.lo)
+                    if it.decimals == 0:
+                        iv = int(round(num))
+                        ctl.setRange(min(int(it.lo), iv), max(int(it.hi), iv))
+                        ctl.setValue(iv)
+                    else:
+                        ctl.setRange(min(float(it.lo), num), max(float(it.hi), num))
+                        ctl.setValue(num)
+            ctl.blockSignals(False)
+
+    def _terje_form_values(self):
+        out = {}
+        for it in TERJE_ITEMS:
+            ctl = self.terje_controls.get(it.key)
+            if ctl is None or not ctl.isEnabled():
+                continue
+            if it.is_bool:
+                out[it.key] = "true" if ctl.isChecked() else "false"
+            elif it.decimals == 0:
+                out[it.key] = str(int(ctl.value()))
+            else:
+                out[it.key] = terje_fmt_value(ctl.value(), "float")
+        return out
+
+    def _terje_set_highlight(self, cards_on):
+        for name, info in getattr(self, "terje_cards", {}).items():
+            badge = cards_on.get(name, "")
+            info["badge"].setText(badge)
+            info["frame"].setProperty("on", "1" if badge else "0")
+            info["frame"].style().unpolish(info["frame"])
+            info["frame"].style().polish(info["frame"])
+
+    def _terje_on_edited(self, *_args):
+        """表单变化：重算「未应用改动」数量与预览档位高亮。"""
+        if getattr(self, "_terje_refreshing", False):
+            return
+        entries = getattr(self, "_terje_entries", None)
+        if not entries:
+            return
+        vals = self._terje_form_values()
+        dirty = [k for k, v in vals.items()
+                 if k in entries and not terje_same(v, entries[k]["value"])]
+        # 表单值匹配哪一档（不匹配 = 自定义微调）
+        tier = ""
+        for tid, _label, _sub, _desc in TERJE_TIERS:
+            ok = True
+            for it in TERJE_ITEMS:
+                e = entries.get(it.key)
+                if e is None or it.key not in vals:
+                    continue
+                if not terje_same(vals[it.key], terje_target(tid, it.key, e["default"], e["kind"])):
+                    ok = False
+                    break
+            if ok:
+                tier = tid
+                break
+        file_tier = getattr(self, "_terje_file_tier", "")
+        cards_on = {}
+        if tier:
+            if tier == file_tier and not dirty:
+                cards_on[tier] = "● 当前"
+            else:
+                cards_on[tier] = "● 预览"
+        elif file_tier:
+            pass
+        self._terje_set_highlight(cards_on)
+        dl = getattr(self, "terje_dirty", None)
+        btn = getattr(self, "btn_terje_apply", None)
+        if dl is not None:
+            if dirty:
+                dl.setText("未应用 %d 项改动" % len(dirty))
+                dl.setStyleSheet("color:#f0b429;")
+            else:
+                dl.setText("与文件一致")
+                dl.setStyleSheet("color:#3fbf8f;")
+            dl.setToolTip("改动项：" + "、".join(dirty[:20]) + ("…" if len(dirty) > 20 else "")
+                          if dirty else "表单当前值与磁盘上的三份配置一致")
+        if btn is not None:
+            btn.setEnabled(bool(dirty))
+
+    def reload_terje(self, quiet=False):
+        """读目标档案三份 cfg：刷新状态、卡片高亮与 58 项表单。"""
+        self._fill_terje_profiles()
+        prof = self.terje_target()
+        miss = terje_missing(prof)
+        st = getattr(self, "terje_state", None)
+        if st is None:
+            return
+        self._terje_refreshing = True
+        try:
+            if miss:
+                self._terje_entries = {}
+                self._terje_file_tier = ""
+                st.setText("✘ 缺少 %d 个配置" % len(miss))
+                st.setStyleSheet("color:#e5484d;")
+                st.setToolTip("%s\n缺少：%s\n该档案没有 TerjeSettings，请确认目标配置文件夹是否正确。"
+                              % (terje_base(prof), ", ".join(miss)))
+                self._terje_sync_controls({})
+                self._terje_set_highlight({})
+                dl = getattr(self, "terje_dirty", None)
+                if dl is not None:
+                    dl.setText("")
+                    dl.setStyleSheet("")
+                    dl.setToolTip("")
+                btn = getattr(self, "btn_terje_apply", None)
+                if btn is not None:
+                    btn.setEnabled(False)
+                for info in getattr(self, "terje_cards", {}).values():
+                    info["btn"].setEnabled(False)
+                if not quiet:
+                    self.log("TERJE :: 未找到完整配置 %s" % terje_base(prof))
+                return
+            entries = terje_read_all(terje_base(prof))
+            if not entries:
+                st.setText("○ 未检测")
+                st.setStyleSheet("color:#e5484d;")
+                st.setToolTip("%s\n三份 cfg 均无法解析出配置项。" % terje_base(prof))
+                if not quiet:
+                    self.log("TERJE :: 配置解析为空 %s" % terje_base(prof))
+                return
+            lvl = terje_detect(entries)
+            lv_name = {"casual": "休闲", "standard": "标准", "hardcore": "硬核",
+                       "custom": "自定义"}.get(lvl, "未检测")
+            self._terje_entries = entries
+            self._terje_file_tier = lvl if lvl != "custom" else ""
+            st.setText("● 当前：%s" % lv_name)
+            st.setStyleSheet("color:#3fbf8f;" if lvl != "custom" else "color:#f0b429;")
+            st.setToolTip("%s\n共读取 %d 项（其中关键项 %d 项）"
+                          % (terje_base(prof), len(entries),
+                             sum(1 for it in TERJE_ITEMS if it.key in entries)))
+            self._terje_sync_controls(entries)
+            for info in getattr(self, "terje_cards", {}).values():
+                info["btn"].setEnabled(True)
+            sc = getattr(self, "terje_scroll", None)
+            if sc is not None:
+                sc.verticalScrollBar().setValue(0)     # 进入页面 / 重载后回到表单顶部
+        finally:
+            self._terje_refreshing = False
+        self._terje_on_edited()
+
+    def preview_terje_tier(self, tier):
+        """把某一档预设填进表单（只预览、不写盘）。"""
+        entries = getattr(self, "_terje_entries", None)
+        if not entries:
+            return
+        label = TERJE_LABEL.get(tier, tier)
+        self._terje_refreshing = True
+        try:
+            for it in TERJE_ITEMS:
+                e = entries.get(it.key)
+                ctl = self.terje_controls.get(it.key)
+                if e is None or ctl is None or not ctl.isEnabled():
+                    continue
+                want = terje_target(tier, it.key, e["default"], e["kind"])
+                ctl.blockSignals(True)
+                if it.is_bool:
+                    ctl.setChecked(str(want).strip().lower() in ("true", "1", "yes"))
+                else:
+                    num = _terje_num(want)
+                    if num is not None:
+                        if it.decimals == 0:
+                            iv = int(round(num))
+                            ctl.setRange(min(ctl.minimum(), iv), max(ctl.maximum(), iv))
+                            ctl.setValue(iv)
+                        else:
+                            ctl.setRange(min(ctl.minimum(), num), max(ctl.maximum(), num))
+                            ctl.setValue(num)
+                ctl.blockSignals(False)
+        finally:
+            self._terje_refreshing = False
+        self.log("TERJE :: 已预览「%s」档（未写盘）" % label)
+        self._terje_on_edited()
+
+    def apply_terje_changes(self):
+        prof = self.terje_target()
+        miss = terje_missing(prof)
+        if miss:
+            HackerDialog(self, "缺少配置",
+                         "档案「%s」缺少：\n%s\n\n请确认目标配置文件夹是否正确。"
+                         % (prof, "\n".join(TERJE_DIR + "/" + f for f in miss)),
+                         ["知道了"]).exec()
+            return
+        entries = getattr(self, "_terje_entries", None) or {}
+        vals = self._terje_form_values()
+        if not entries or not vals:
+            return
+        changes = [(k, entries[k]["value"], v) for k, v in vals.items()
+                   if k in entries and not terje_same(entries[k]["value"], v)]
+        if not changes:
+            HackerDialog(self, "没有改动",
+                         "当前表单与磁盘上的三份 Terje 配置一致，无需写入。",
+                         ["知道了"]).exec()
+            return
+        running = self.server_proc is not None and self.server_proc.poll() is None
+        lines = []
+        for k, old, new in changes[:8]:
+            it = TERJE_BY_KEY.get(k)
+            lines.append("  · %s：%s → %s" % (it.label if it else k, old, new))
+        if len(changes) > 8:
+            lines.append("  … 等共 %d 项" % len(changes))
+        body = ("目标档案：%s\n目录：%s\n\n将写入 %d 项改动：\n%s\n\n"
+                "写入前会自动留 .bak 备份；只替换值，注释/格式保持不变。\n%s"
+                % (prof, terje_base(prof), len(changes), "\n".join(lines),
+                   "\n服务端正在运行：本次改动要重启服务端才生效。" if running else ""))
+        dlg = HackerDialog(self, "应用 Terje 设置改动", body, ["应用", "取消"], default_index=0)
+        dlg.exec()
+        if dlg.result_index != 0:
+            self.log("TERJE :: 已取消，未改动配置")
+            return
+        try:
+            chg, missing, backups, written = terje_apply(terje_base(prof), vals)
+        except Exception as e:
+            self.log("TERJE :: 写入失败 %s" % e)
+            HackerDialog(self, "写入失败", "目标：%s\n\n错误：%s" % (terje_base(prof), e),
+                         ["知道了"]).exec()
+            return
+        self.log("TERJE :: 已写入 %d 项改动 → %s（文件 %d 个，备份 %d 份）"
+                 % (len(chg), prof, len(written), len(backups)))
+        if missing:
+            self.log("TERJE :: 以下键在配置文件中不存在，未写入：%s" % ", ".join(missing))
+            HackerDialog(self, "部分键未找到",
+                         "有 %d 个键在三份 cfg 里找不到，已跳过：\n%s"
+                         % (len(missing), "\n".join("  · " + k for k in missing)),
+                         ["知道了"]).exec()
+        self.reload_terje(quiet=True)
+
+    def restore_terje_backup(self):
+        prof = self.terje_target()
+        if terje_missing(prof):
+            HackerDialog(self, "无法还原",
+                         "档案「%s」缺少 Terje 配置：\n%s" % (prof, ", ".join(terje_missing(prof))),
+                         ["知道了"]).exec()
+            return
+        dlg = HackerDialog(
+            self, "还原 Terje 配置",
+            "把档案「%s」的三份 Terje 配置从各自最新的 .bak 备份还原。\n"
+            "会覆盖当前三份文件的改动。" % prof,
+            ["还原", "取消"], default_index=1)
+        dlg.exec()
+        if dlg.result_index != 0:
+            self.log("TERJE :: 已取消还原")
+            return
+        try:
+            done = terje_restore(prof)
+        except Exception as e:
+            self.log("TERJE :: 还原失败 %s" % e)
+            return
+        self.log("TERJE :: 已从备份还原 %d 个文件：%s" % (len(done), ", ".join(done) or "无备份"))
+        self.reload_terje(quiet=True)
+
+
     # ---------- 中央经济参数页（db/globals.xml，与地图绑定） ----------
     def _build_globals_page(self):
         page = QWidget()
@@ -6437,6 +8074,8 @@ class Launcher(QMainWindow):
     def _num(v):
         if v is None:
             return "--"
+        if isinstance(v, str):
+            return v
         if isinstance(v, bool):
             return "是" if v else "否"
         if isinstance(v, int):
@@ -6930,6 +8569,10 @@ class Launcher(QMainWindow):
             self.reload_inedia(quiet=True)
         elif row == 7:                     # 经济参数：进入时按当前地图重读 db/globals.xml
             self.reload_globals(quiet=True)
+        elif row == 8:                     # 钓鱼难度：进入时重读配置并判定当前档位
+            self.reload_fishing(quiet=True)
+        elif row == 9:                     # Terje 设置：进入时重读 Core/Skills/Medicine 并判定当前档位
+            self.reload_terje(quiet=True)
 
     def _on_cfg_mode(self, idx):
         if idx == 2:  # 更换地图：载入当前地图绑定的模组配置（无绑定则留空=默认）
@@ -9028,10 +10671,173 @@ class Launcher(QMainWindow):
             QMessageBox.critical(self, "START FAIL", str(e))
             self.log("ERROR :: 客户端启动失败：%s" % e)
 
+    # ---------- 系统托盘 / 关闭行为 ----------
+
+    def _init_tray(self):
+        """创建常驻托盘图标：左键恢复窗口，右键菜单可恢复 / 重置关闭询问 / 退出。"""
+        if self._tray is not None:
+            return self._tray
+        try:
+            if not QSystemTrayIcon.isSystemTrayAvailable():
+                return None
+        except Exception:
+            return None
+        icon = self.windowIcon()
+        if icon.isNull():
+            p = app_icon_path()
+            if p is not None:
+                icon = QIcon(str(p))
+        tray = QSystemTrayIcon(icon, self)
+        tray.setObjectName("bmTrayIcon")
+        tray.setToolTip(APP_TITLE)
+        menu = QMenu(self)
+        menu.setObjectName("trayMenu")
+        act_show = QAction("显示主窗口", menu)
+        act_show.triggered.connect(self._restore_from_tray)
+        menu.addAction(act_show)
+        act_reset = QAction("关闭时重新询问方式", menu)
+        act_reset.triggered.connect(self._reset_close_action)
+        menu.addAction(act_reset)
+        menu.addSeparator()
+        act_quit = QAction("退出", menu)
+        act_quit.triggered.connect(self._quit_from_tray)
+        menu.addAction(act_quit)
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self._tray = tray
+        self._tray_menu = menu      # 持有引用，防止被 GC
+        return tray
+
+    def _on_tray_activated(self, reason):
+        try:
+            if reason in (QSystemTrayIcon.ActivationReason.Trigger,
+                          QSystemTrayIcon.ActivationReason.DoubleClick):
+                self._restore_from_tray()
+        except Exception:
+            pass
+
+    def _restore_from_tray(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _start_activate_watcher(self):
+        """单实例：定时检查“再次启动”信号文件，收到就自己恢复窗口。
+
+        用 QTimer 轮询而不是从第二个进程调 ShowWindow，原因是被 hide() 到托盘的
+        Qt 窗口被外部强行显示时 Qt 不知道它已显示，不会重绘 → 白屏。
+        """
+        try:
+            if ACTIVATE_FLAG.exists():
+                ACTIVATE_FLAG.unlink()
+        except Exception:
+            pass
+        try:
+            t = QTimer(self)
+            t.setInterval(250)
+            t.timeout.connect(self._poll_activate_request)
+            t.start()
+            self._activate_timer = t
+        except Exception:
+            self._activate_timer = None
+
+    def _poll_activate_request(self):
+        try:
+            if not ACTIVATE_FLAG.exists():
+                return
+            print("SINGLE :: watcher saw flag", flush=True)
+            try:
+                ACTIVATE_FLAG.unlink()
+            except Exception:
+                pass
+            self._restore_from_tray()
+            self.log("SINGLE :: 收到再次启动请求，已恢复窗口到前台")
+            print("SINGLE :: restored from tray", flush=True)
+        except Exception as e:
+            print("SINGLE :: watcher error: %r" % (e,), flush=True)
+
+    def _hide_to_tray(self):
+        if self._tray is None:
+            self._init_tray()
+        self.hide()
+        if self._tray is not None:
+            self._tray.show()
+            if not self._tray_hint_shown:
+                self._tray_hint_shown = True
+                try:
+                    self._tray.showMessage(
+                        APP_TITLE,
+                        "已退出到系统托盘。左键点图标恢复窗口，右键菜单点「退出」可完全关闭。",
+                        QSystemTrayIcon.MessageIcon.Information, 4000)
+                except Exception:
+                    pass
+        self.log("TRAY :: 已退出到系统托盘（右键托盘图标 → 退出 可完全关闭）")
+
+    def _reset_close_action(self):
+        self.cfg["close_action"] = ""
+        self.save_config(quiet=True)
+        self.log("TRAY :: 关闭行为已重置为「每次询问」")
+        if self._tray is not None:
+            try:
+                self._tray.showMessage(APP_TITLE, "已重置：下次点 X 会重新询问关闭方式。",
+                                       QSystemTrayIcon.MessageIcon.Information, 2500)
+            except Exception:
+                pass
+
+    def _quit_from_tray(self):
+        self._explicit_quit = True
+        try:
+            self.save_config(quiet=True)
+        except Exception:
+            pass
+        if self._tray is not None:
+            self._tray.hide()
+        self.close()
+        try:
+            QApplication.instance().quit()
+        except Exception:
+            pass
+
     def closeEvent(self, event):
         print("closeEvent triggered", flush=True)
         self.save_config()
-        super().closeEvent(event)
+        if self._explicit_quit:
+            if self._tray is not None:
+                self._tray.hide()
+            super().closeEvent(event)
+            return
+
+        pref = str(self.cfg.get("close_action", "") or "").strip().lower()
+        if pref not in ("tray", "exit"):
+            dlg = CloseActionDialog(self)
+            dlg.exec()
+            choice = dlg.choice
+            if choice not in ("tray", "exit"):
+                # 点了「取消」或对话框右上角 X：留在窗口内，不关
+                event.ignore()
+                return
+            pref = choice
+            if dlg.remember:
+                self.cfg["close_action"] = pref
+                self.save_config(quiet=True)
+                self.log("TRAY :: 已记住关闭方式：%s（托盘右键「关闭时重新询问方式」可重置）"
+                         % ("退出到系统托盘" if pref == "tray" else "直接关闭"))
+            else:
+                if self.cfg.get("close_action"):
+                    self.cfg["close_action"] = ""
+                    self.save_config(quiet=True)
+                    self.log("TRAY :: 关闭行为重置为「每次询问」")
+
+        if pref == "tray":
+            event.ignore()
+            self._hide_to_tray()
+        else:
+            self._explicit_quit = True
+            if self._tray is not None:
+                self._tray.hide()
+            self.log("EXIT :: 直接关闭启动器")
+            super().closeEvent(event)
 
 
 CRASH_LOG = DATA_DIR / "launcher_crash.log"
@@ -9134,9 +10940,65 @@ def dump_crash(exc_info=None):
         pass
 
 
+SINGLE_INSTANCE_MUTEX = "Local\\BM_DayZ_Launcher_SingleInstance"
+ACTIVATE_FLAG = DATA_DIR / "launcher_activate.flag"
+
+
+def activate_existing_instance():
+    """单实例：已有 BM整合包启动器 在运行时，通知它自己把窗口显示到前台，并返回 True。
+
+    用命名互斥量判断是否有实例在跑（进程退出/崩溃时系统自动释放）。
+    注意：不能从外部 ShowWindow 强行显示 Qt 窗口——如果原窗口是 hide() 缩在托盘里的，
+    Qt 内部仍是隐藏状态，不会重绘，会变成一片空白。所以这里只写一个信号文件，
+    由运行中的实例自己的 QTimer 收到后调用 Qt 的 showNormal()/raise_()/activateWindow()。
+    """
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        h = k32.CreateMutexW(None, False, SINGLE_INSTANCE_MUTEX)
+        err = k32.GetLastError()
+        if not h or err != 183:          # 183 = ERROR_ALREADY_EXISTS → 没有别的实例
+            return False
+    except Exception:
+        return False
+    # 通知运行中的实例：自己恢复窗口（Qt 原生方式，不会白屏）
+    notified = False
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        ACTIVATE_FLAG.write_text("%d\n" % os.getpid(), encoding="utf-8")
+        notified = True
+        print("SINGLE :: wrote flag %s" % ACTIVATE_FLAG, flush=True)
+    except Exception as e:
+        print("SINGLE :: write flag failed: %r" % (e,), flush=True)
+    if not notified:
+        # 兜底：信号文件写不进去时才退回 Win32 显示（旧实例可能是没有该机制的版本）
+        try:
+            u32 = ctypes.windll.user32
+            u32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+            u32.FindWindowW.restype = ctypes.c_void_p
+            hwnd = 0
+            for _ in range(20):
+                hwnd = u32.FindWindowW(None, APP_TITLE)
+                if hwnd:
+                    break
+                time.sleep(0.1)
+            if hwnd:
+                u32.ShowWindow(hwnd, 9)
+                u32.SetForegroundWindow(hwnd)
+                u32.BringWindowToTop(hwnd)
+        except Exception:
+            pass
+    return True
+
+
 def main():
     ensure_streams()
     detach_console()
+
+    if activate_existing_instance():
+        print("SINGLE :: 已有实例在运行，已唤起到前台，本实例退出", flush=True)
+        return
 
     def _hook(t, v, tb):
         dump_crash((t, v, tb))

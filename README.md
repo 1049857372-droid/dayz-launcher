@@ -9,16 +9,16 @@ DayZ 私服整合包启动器（PySide6 单文件 GUI）。管理客户端/服�
 | 项 | 地址 |
 |---|---|
 | 最新版 Release | https://github.com/1049857372-droid/dayz-launcher/releases/latest |
-| 本版 exe 直链 | [DayZ-Launcher-v1.30.10.exe](https://github.com/1049857372-droid/dayz-launcher/releases/download/v1.30.10/DayZ-Launcher-v1.30.10.exe)（24.5 MB） |
+| 本版 exe 直链 | [DayZ-Launcher-v1.30.12.exe](https://github.com/1049857372-droid/dayz-launcher/releases/download/v1.30.12/DayZ-Launcher-v1.30.12.exe)（27.5 MB） |
 | 版本清单 | [`version.json`](version.json) |
 | 镜像（国内加速） | 在直链前加 `https://ghproxy.net/` 或 `https://gh-proxy.com/` |
 
 ```
-SHA256: 676d63516a3381af3354d04e13d1879e487483b9505277c567d2e1a7b59dfb70
-大小  : 25651810 字节
+SHA256: d91df761e34d9e35caf18ff07b487d1d8a04c4bd985d5a122574a28a2a15008c
+大小  : 28855831 字节
 ```
 
-下载后核对：`certutil -hashfile DayZ-Launcher-v1.30.10.exe SHA256`。哈希不一致说明包不完整，不要运行。
+下载后核对：`certutil -hashfile DayZ-Launcher-v1.30.12.exe SHA256`。哈希不一致说明包不完整，不要运行。
 
 > **从 1.30.2 起可以在启动器里直接更新**：标题栏「↓ 检查更新」→ 发现新版变青色 → 点一下下载 → 自动校验 SHA256 → 自动替换重启。旧版会备份成 `<当前exe>.old`。
 >
@@ -35,6 +35,9 @@ SHA256: 676d63516a3381af3354d04e13d1879e487483b9505277c567d2e1a7b59dfb70
 - **玩家信息 / 存档**：解析 `mpmissions` 与 storage，检测存档与模组不匹配并可备份重建
 - **日志管理**：客户端缓存 / 服务端 RPT / 客户端日志三合一
 - **丧尸难度**：Inedia AI 三档（硬核 / 中等 / 休闲），带参数指纹防止预设过期
+- **钓鱼难度**：三档（硬核 / 中等 / 休闲）一键设置 FC 渔获权重、FunFishing 钓鱼小游戏（命中次数 / 扫描时间 / 绿区宽度）与 Terje 钓鱼技能参数，附参数对照表
+- **Terje 设置**：三档（硬核 / 标准 / 休闲）批量套用 TerjeSkills 技能与生存参数（58 项），显示当前档位与改动对比
+- **单实例**：同时只运行一个启动器，重复双击不再多开，自动把已有窗口（含托盘 / 最小化）唤回前台
 
 ## 目录约定
 
@@ -68,6 +71,13 @@ $env:GITHUB_TOKEN = "ghp_xxx"      # 需要 repo 权限
 脚本会：打包 → 算 SHA256 → 写 `version.json` → commit + tag + push → 调 API 建 Release 并把 exe 作为附件上传。
 
 ## 更新日志
+
+### 1.30.12
+- **新增「钓鱼难度」页**：硬核 / 中等 / 休闲三档（休闲在最右），一键设置 `FC_Fish_Equip_config.json` 渔获权重、`NY_FunFishing.json` 小游戏（PerfectStrikes / SweepDurationMs / GreenZoneWidthPercent）与 Terje 钓鱼技能参数，附参数对照表
+- **新增「Terje 设置」页**：硬核 / 标准 / 休闲三档，批量套用 TerjeSkills 技能与生存参数（58 项），带当前档位识别、改动预览与确认框
+- **修复打开钓鱼难度页闪退**：对照表里的说明文本传给 `_num()` 时 `%g` 抛 TypeError，PySide6 槽内未捕获异常会直接结束进程
+- **单实例 + 托盘唤回**：重复双击 exe 不再多开；已有实例在托盘 / 最小化时由它自己恢复窗口到前台，同时修复外部 `ShowWindow` 导致的白屏
+- 各页三档卡片统一为「硬核 在左、休闲 在右」
 
 ### 1.30.10
 - **服务器状态面板按模式重构**：客户端模式只显示 环境 / 挂载模组数量 / IP / 端口 / LAN 服务器表；服务端模式显示 挂载模组(客·服) / 当前地图 / 环境 / 模组配置 / 运行状态 / 服务端就绪
